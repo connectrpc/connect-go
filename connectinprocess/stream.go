@@ -17,6 +17,7 @@ package connectinprocess
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -133,7 +134,7 @@ func (p *streamPair) send(slot *pipe, msg any) error {
 		slot.filled = true
 		slot.cond.Broadcast()
 	}()
-	slot.err = p.t.copy(dst, msg)
+	slot.err = asUnexpectedEOF(p.t.copy(dst, msg))
 	copied = true
 	return nil
 }
@@ -347,6 +348,21 @@ func withoutCause(err *connect.Error) *connect.Error {
 		clone = clone.WithDetail(detail)
 	}
 	return clone
+}
+
+// asUnexpectedEOF converts an error from a CopyFunc that matches io.EOF into
+// one that matches io.ErrUnexpectedEOF instead, as connecthttp does for codecs
+// and compressors. A CopyFunc shouldn't report io.EOF, but one that does
+// would otherwise make a failed copy look like the clean end of the stream.
+// The error's text is kept. Other errors are returned unchanged.
+func asUnexpectedEOF(err error) error {
+	if !errors.Is(err, io.EOF) {
+		return err
+	}
+	if err == io.EOF { //nolint:errorlint // only io.EOF itself has no other text to keep
+		return io.ErrUnexpectedEOF
+	}
+	return fmt.Errorf("%w: %v", io.ErrUnexpectedEOF, err) //nolint:errorlint // wrapping err would match io.EOF again
 }
 
 // syncHeader copies src into dst. The values are cloned because the server

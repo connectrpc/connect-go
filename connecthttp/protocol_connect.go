@@ -1172,7 +1172,8 @@ func (u *connectUnaryUnmarshaler) Unmarshal(message any) *connect.Error {
 
 func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(context.Context, io.Reader, any) error) *connect.Error {
 	if u.alreadyRead {
-		return connect.Errorf(connect.CodeInternal, "%s", io.EOF).WithCause(io.EOF)
+		// A unary response has one message, so the stream has ended cleanly.
+		return connect.Errorf(connect.CodeUnknown, "%s", io.EOF).WithCause(io.EOF)
 	}
 	u.alreadyRead = true
 	data := bufferpool.Get()
@@ -1206,6 +1207,7 @@ func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(cont
 	}
 	size := data.Len() // before unmarshal drains the buffer
 	if err := unmarshal(u.ctx, data, message); err != nil {
+		err = asUnexpectedEOF(err)
 		return connect.Errorf(connect.CodeInvalidArgument, "unmarshal message: %s", err).WithCause(err)
 	}
 	if u.stats != nil {

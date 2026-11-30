@@ -771,6 +771,7 @@ func grpcErrorForTrailer(ctx context.Context, protobuf connect.Codec, trailer ht
 		}
 		statusCode, statusMessage, details, err := grpcUnmarshalStatus(ctx, protobuf, detailsBinary)
 		if err != nil {
+			err = asUnexpectedEOF(err)
 			return connect.Errorf(connect.CodeInternal, "server returned invalid protobuf for error details: %s", err).WithCause(err)
 		}
 		// Prefer the Protobuf-encoded data to the headers (grpc-go does this too).

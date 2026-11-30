@@ -39,6 +39,7 @@ func newCompressionPool(compressor connect.Compressor) *compressionPool {
 func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readMaxBytes int64) *connect.Error {
 	decompressor, err := c.compressor.Decompress(src)
 	if err != nil {
+		err = asUnexpectedEOF(err)
 		return connect.Errorf(connect.CodeInvalidArgument, "get decompressor: %s", err).WithCause(err)
 	}
 	defer decompressor.Close()
@@ -52,6 +53,7 @@ func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readM
 		if connectErr, ok := asError(err); ok {
 			return connectErr
 		}
+		err = asUnexpectedEOF(err)
 		return connect.Errorf(connect.CodeInvalidArgument, "decompress: %s", err).WithCause(err)
 	}
 	if readMaxBytes > 0 && bytesRead > readMaxBytes {

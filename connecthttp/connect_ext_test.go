@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -435,10 +436,7 @@ func TestServer(t *testing.T) {
 			assert.Nil(t, stream.CloseSend())
 			response, err := stream.Receive()
 			assert.Nil(t, response)
-			assert.True(t, errors.Is(err, io.EOF))
-			var cerr *connect.Error
-			assert.True(t, errors.As(err, &cerr))
-			assert.False(t, cerr.IsRemote())
+			assertEndOfStream(t, err, "Receive")
 			assert.Nil(t, stream.Close()) // clean-up the stream
 		})
 		t.Run("cumsum_cancel_after_first_response", func(t *testing.T) {
@@ -5015,5 +5013,168 @@ func TestReceiveAfterOversizedMessage(t *testing.T) {
 		response, err = stream.Receive()
 		assert.NotNil(t, err)
 		assert.Nil(t, response)
+	})
+}
+
+// TestStreamEndOfStream verifies that both sides of a stream report a clean
+// end the same way.
+func TestStreamEndOfStream(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, opts ...connecthttp.Option) {
+		t.Helper()
+		serverReceiveErr := make(chan error, 1)
+		mux := http.NewServeMux()
+		srv := connect.NewServer()
+		pingv1connect.RegisterPingServiceHandler(srv, &pluggablePingServer{
+			cumSum: func(_ context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+				var err error
+				for err == nil {
+					_, err = stream.Receive()
+				}
+				serverReceiveErr <- err
+				return nil
+			},
+		})
+		connecthttp.Mount(mux, srv)
+		server := memhttptest.NewServer(t, mux)
+		transport := connecthttp.NewTransport(server.Client(), server.URL(), opts...)
+		stream, err := transport.NewClientStream(t.Context(), connect.Spec{
+			StreamType: connect.StreamTypeBidi,
+			Procedure:  pingv1connect.PingServiceCumSumProcedure,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 1}))
+		assert.Nil(t, stream.CloseSend())
+		assertEndOfStream(t, stream.Receive(&pingv1.CumSumResponse{}), "client Receive")
+		assertEndOfStream(t, <-serverReceiveErr, "server Receive")
+		assertEndOfStream(t, stream.Send(&pingv1.CumSumRequest{Number: 2}), "Send after the end")
+	}
+	t.Run("connect", func(t *testing.T) {
+		t.Parallel()
+		run(t)
+	})
+	t.Run("grpc", func(t *testing.T) {
+		t.Parallel()
+		run(t, connecthttp.WithGRPC())
+	})
+	t.Run("grpcweb", func(t *testing.T) {
+		t.Parallel()
+		run(t, connecthttp.WithGRPCWeb())
+	})
+}
+
+// assertEndOfStream checks that err reports the clean end of a stream as
+// io.EOF itself (not an error that wraps it).
+func assertEndOfStream(t *testing.T, err error, operation string) {
+	t.Helper()
+	assert.True(t, err == io.EOF, assert.Sprintf("%s = %v, want io.EOF itself", operation, err)) //nolint:errorlint // must not be wrapped
+}
+
+// eofCodec is a binary Protobuf codec that reports every failure to decode as
+// an error that matches io.EOF, as a misbehaving codec might.
+type eofCodec struct {
+	*connectproto.BinaryCodec
+}
+
+func (eofCodec) UnmarshalRead(context.Context, io.Reader, any) error {
+	return fmt.Errorf("eofCodec: %w", io.EOF)
+}
+
+// eofCompressor is a gzip compressor whose Decompress reports every failure
+// as an error that matches io.EOF, as a misbehaving compressor might.
+type eofCompressor struct {
+	*connectgzip.Compressor
+}
+
+func (eofCompressor) Decompress(io.Reader) (io.ReadCloser, error) {
+	return nil, fmt.Errorf("eofCompressor: %w", io.EOF)
+}
+
+// TestMisbehavingCodecEOF verifies that a codec or compressor that reports
+// io.EOF for a message it can't decode doesn't make the message look like the
+// clean end of the stream.
+func TestMisbehavingCodecEOF(t *testing.T) {
+	t.Parallel()
+	pingServer := &pluggablePingServer{
+		ping: func(_ context.Context, request *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+			return &pingv1.PingResponse{Number: request.GetNumber()}, nil
+		},
+		countUp: func(_ context.Context, request *pingv1.CountUpRequest, stream pingv1connect.PingServiceCountUpServerStream) error {
+			return stream.Send(&pingv1.CountUpResponse{Number: request.GetNumber()})
+		},
+	}
+	newClient := func(t *testing.T, serverOpts []connecthttp.Option, clientOpts []connecthttp.Option) pingv1connect.PingServiceClient {
+		t.Helper()
+		mux := http.NewServeMux()
+		srv := connect.NewServer()
+		pingv1connect.RegisterPingServiceHandler(srv, pingServer)
+		connecthttp.Mount(mux, srv, serverOpts...)
+		server := memhttptest.NewServer(t, mux)
+		return pingv1connect.NewPingServiceClient(
+			connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), clientOpts...)),
+		)
+	}
+	// assertDecodeError checks that err reports a message that couldn't be
+	// decoded, not the end of the stream.
+	assertDecodeError := func(t *testing.T, err error, operation string) {
+		t.Helper()
+		assert.Equal(t, connect.CodeOf(err), connect.CodeInvalidArgument, assert.Sprintf("%s = %v", operation, err))
+		assert.False(t, errors.Is(err, io.EOF), assert.Sprintf("%s = %v, which matches io.EOF", operation, err))
+	}
+	run := func(t *testing.T, protocolOpts ...connecthttp.Option) {
+		t.Helper()
+		t.Run("client_codec", func(t *testing.T) {
+			t.Parallel()
+			client := newClient(t, nil, append(slices.Clone(protocolOpts),
+				connecthttp.WithCodecs(eofCodec{connectproto.NewBinaryCodec()}),
+			))
+			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+			assertDecodeError(t, err, "Ping")
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			stream, err := client.CountUp(t.Context(), &pingv1.CountUpRequest{Number: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			_, err = stream.Receive()
+			assertDecodeError(t, err, "CountUp Receive")
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		})
+		// Servers send their own errors without causes, so the client can only
+		// check the code. Before, the server reported the request it couldn't
+		// decode as a missing message.
+		t.Run("server_codec", func(t *testing.T) {
+			t.Parallel()
+			client := newClient(t,
+				[]connecthttp.Option{connecthttp.WithCodecs(eofCodec{connectproto.NewBinaryCodec()})},
+				protocolOpts,
+			)
+			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+			assertDecodeError(t, err, "Ping")
+		})
+		t.Run("server_compressor", func(t *testing.T) {
+			t.Parallel()
+			client := newClient(t,
+				[]connecthttp.Option{connecthttp.WithCompressors(eofCompressor{connectgzip.New()})},
+				append(slices.Clone(protocolOpts), connecthttp.WithSendGzip(), connecthttp.WithCompressMinBytes(1)),
+			)
+			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+			assertDecodeError(t, err, "Ping")
+		})
+	}
+	t.Run("connect", func(t *testing.T) {
+		t.Parallel()
+		run(t)
+	})
+	t.Run("grpc", func(t *testing.T) {
+		t.Parallel()
+		run(t, connecthttp.WithGRPC())
+	})
+	t.Run("grpcweb", func(t *testing.T) {
+		t.Parallel()
+		run(t, connecthttp.WithGRPCWeb())
 	})
 }

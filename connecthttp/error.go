@@ -86,13 +86,40 @@ func asError(err error) (*connect.Error, bool) {
 	return connectErr, ok && connectErr != nil // Protect against typed nils (*connect.Error)(nil).
 }
 
-// wrapIfUncoded ensures that all errors are wrapped. It leaves already-wrapped
-// errors unchanged, uses wrapIfContextError to apply codes to context.Canceled
-// and context.DeadlineExceeded, and falls back to wrapping other errors with
-// connect.CodeUnknown.
+// isEndOfStream reports whether err is the clean end of a stream: io.EOF,
+// possibly wrapped, such as errSpecialEnvelope. Only a clean end may match
+// io.EOF: an incomplete message is reported as io.ErrUnexpectedEOF.
+func isEndOfStream(err error) bool {
+	return errors.Is(err, io.EOF)
+}
+
+// asUnexpectedEOF converts an error from a codec or compressor that matches
+// io.EOF into one that matches io.ErrUnexpectedEOF instead. A codec or
+// compressor that runs out of input mid-message should report
+// io.ErrUnexpectedEOF, but one that reports io.EOF could otherwise make a
+// malformed message look like the clean end of the stream. The error's text
+// is kept. Other errors are returned unchanged.
+func asUnexpectedEOF(err error) error {
+	if !errors.Is(err, io.EOF) {
+		return err
+	}
+	if err == io.EOF { //nolint:errorlint // only io.EOF itself has no other text to keep
+		return io.ErrUnexpectedEOF
+	}
+	return fmt.Errorf("%w: %v", io.ErrUnexpectedEOF, err) //nolint:errorlint // wrapping err would match io.EOF again
+}
+
+// wrapIfUncoded converts an error from a stream into the error its caller
+// sees. It returns io.EOF itself for the clean end of a stream, leaves other
+// coded errors unchanged, uses wrapIfContextError to apply codes to
+// context.Canceled and context.DeadlineExceeded, and wraps other errors with
+// [connect.CodeUnknown].
 func wrapIfUncoded(err error) error {
 	if err == nil {
 		return nil
+	}
+	if isEndOfStream(err) {
+		return io.EOF
 	}
 	maybeCodedErr := wrapIfContextError(err)
 	if _, ok := asError(maybeCodedErr); ok {
