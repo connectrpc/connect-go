@@ -16,6 +16,7 @@ package connecthttp
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math"
 	"strings"
@@ -66,10 +67,7 @@ func (c *compressionPool) Compress(dst *bytes.Buffer, src *bytes.Buffer) *connec
 		return connect.Errorf(connect.CodeUnknown, "get compressor: %s", err).WithCause(err)
 	}
 	_, err = src.WriteTo(compressor)
-	if closeErr := compressor.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	if err := errors.Join(err, compressor.Close()); err != nil {
 		err = wrapIfContextError(err)
 		if connectErr, ok := asError(err); ok {
 			return connectErr
