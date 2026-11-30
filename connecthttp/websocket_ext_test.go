@@ -1713,6 +1713,45 @@ func TestWebSocketClientDialError(t *testing.T) {
 	})
 }
 
+func TestWebSocketServerHTTPTimeouts(t *testing.T) {
+	t.Parallel()
+	// net/http clears these deadlines when the handler hijacks the connection.
+	streamOutlives := func(t *testing.T, option memhttp.Option) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			mux := http.NewServeMux()
+			server := connect.NewServer()
+			pingv1connect.RegisterPingServiceHandler(server, &websocketPingServer{})
+			connecthttp.Mount(mux, server, connecthttp.WithWebSocket())
+			httpServer := memhttptest.NewServer(t, mux, option)
+			client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+				&http.Client{Transport: httpServer.TransportHTTP1()}, httpServer.URL(), connecthttp.WithWebSocket(),
+			)))
+			stream, err := client.CumSum(t.Context())
+			assert.Nil(t, err)
+			for range 2 {
+				assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 1}))
+				_, err = stream.Receive()
+				assert.Nil(t, err)
+				time.Sleep(2 * time.Second)
+			}
+			assert.Nil(t, stream.CloseSend())
+			_, err = stream.Receive()
+			assert.ErrorIs(t, err, io.EOF)
+			// Outlast coder's 5s close handshake before the bubble ends.
+			time.Sleep(10 * time.Second)
+		})
+	}
+	t.Run("read_timeout", func(t *testing.T) {
+		t.Parallel()
+		streamOutlives(t, memhttp.WithReadTimeout(time.Second))
+	})
+	t.Run("write_timeout", func(t *testing.T) {
+		t.Parallel()
+		streamOutlives(t, memhttp.WithWriteTimeout(time.Second))
+	})
+}
+
 func TestWebSocketServerFirstMessageTimeout(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

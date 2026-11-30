@@ -127,6 +127,18 @@ var (
 //
 // The handshake uses HTTP/1.1. An HTTP/2-only client can't dial.
 //
+// A server RPC ends at the request context deadline or the client timeout,
+// whichever comes first. To bound RPCs on the server, set a deadline on the
+// request context in HTTP middleware.
+//
+// A deadline set inside a [connect.ServerInterceptor] reaches the procedure's
+// context, but it does not interrupt a blocked Receive or Send on the
+// connection.
+//
+// [http.Server] ReadTimeout and WriteTimeout stop applying once the
+// connection upgrades, and [http.TimeoutHandler] cannot upgrade connections.
+// The server waits up to 10 seconds for the first message.
+//
 // An [*http.Client] works as is. Its Timeout bounds only the handshake. Use
 // a context deadline to bound an RPC.
 //

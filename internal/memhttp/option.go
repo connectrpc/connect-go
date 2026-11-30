@@ -23,6 +23,8 @@ import (
 type config struct {
 	CleanupTimeout time.Duration
 	ErrorLog       *log.Logger
+	ReadTimeout    time.Duration
+	WriteTimeout   time.Duration
 }
 
 // An Option configures a Server.
@@ -55,5 +57,19 @@ func WithErrorLog(l *log.Logger) Option {
 func WithCleanupTimeout(d time.Duration) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.CleanupTimeout = d
+	})
+}
+
+// WithReadTimeout sets [http.Server.ReadTimeout].
+func WithReadTimeout(d time.Duration) Option {
+	return optionFunc(func(cfg *config) {
+		cfg.ReadTimeout = d
+	})
+}
+
+// WithWriteTimeout sets [http.Server.WriteTimeout].
+func WithWriteTimeout(d time.Duration) Option {
+	return optionFunc(func(cfg *config) {
+		cfg.WriteTimeout = d
 	})
 }
