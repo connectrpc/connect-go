@@ -263,8 +263,8 @@ func (s *websocketClientStream) handshake() (*websocket.Conn, error) {
 }
 
 // websocketHandshakeHeader moves the caller's User-Agent from metadata to the
-// handshake, since the server rejects a metadata key that is also a handshake
-// header. As on Connect, a key without values sends no User-Agent at all.
+// handshake, since a handshake header needs no entry on the server's allow
+// list. As on Connect, a key without values sends no User-Agent at all.
 func websocketHandshakeHeader(requestHeader *connect.Header, metadata http.Header) http.Header {
 	if !requestHeader.Has(headerUserAgent) {
 		return http.Header{headerUserAgent: {defaultConnectUserAgent}}
@@ -321,7 +321,7 @@ func (s *websocketClientStream) receive(msg any) error {
 				return newWebSocketProtocolError("second M message")
 			}
 			s.receivedHeader = true
-			header, decodeErr := websocketDecodeMetadata(buffer.Bytes(), false)
+			header, _, decodeErr := websocketDecodeMetadata(buffer.Bytes(), false)
 			if decodeErr != nil {
 				return decodeErr
 			}

@@ -1366,7 +1366,7 @@ func TestHandlerErrorScrub(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, pingServer)
-	connecthttp.Mount(mux, srv, connecthttp.WithWebSocket())
+	connecthttp.Mount(mux, srv, connecthttp.WithWebSocket(), connecthttp.WithWebSocketAllowedHeaders("X-Error-Case"))
 	server := memhttptest.NewServer(t, mux)
 
 	assertScrubbed := func(t *testing.T, err error, wantCode connect.Code) {

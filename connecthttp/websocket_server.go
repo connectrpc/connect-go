@@ -20,9 +20,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -38,6 +41,8 @@ const (
 	// The server pings after writing nothing for this long, below the common
 	// 60s idle timeout of proxies and load balancers.
 	websocketPingInterval = 30 * time.Second
+	// An error names at most this many refused keys of M.
+	websocketMaxRefusedKeys = 10
 )
 
 // websocketServerStream's Receive and Send may run concurrently. read owns
@@ -317,7 +322,7 @@ func (s *websocketServerStream) connectionEnded(err error) error {
 }
 
 // receiveMetadata waits for M, failing the RPC if it doesn't arrive in time.
-func (s *websocketServerStream) receiveMetadata() (http.Header, error) {
+func (s *websocketServerStream) receiveMetadata() (http.Header, []string, error) {
 	timer := time.NewTimer(websocketFirstMessageTimeout)
 	defer timer.Stop()
 	var message websocketMessage
@@ -325,22 +330,22 @@ func (s *websocketServerStream) receiveMetadata() (http.Header, error) {
 	select {
 	case message, more = <-s.messages:
 	case <-timer.C:
-		return nil, s.fail(connect.Errorf(connect.CodeDeadlineExceeded, "no M message within %s", websocketFirstMessageTimeout))
+		return nil, nil, s.fail(connect.Errorf(connect.CodeDeadlineExceeded, "no M message within %s", websocketFirstMessageTimeout))
 	case <-s.ctx.Done():
-		return nil, wrapIfContextError(context.Cause(s.ctx))
+		return nil, nil, wrapIfContextError(context.Cause(s.ctx))
 	}
 	if !more {
-		return nil, s.fail(newWebSocketProtocolError("first message is C, expected M"))
+		return nil, nil, s.fail(newWebSocketProtocolError("first message is C, expected M"))
 	}
 	defer bufferpool.Put(message.buffer)
 	if message.marker != websocketMarkerLeadingMetadata {
-		return nil, s.fail(newWebSocketProtocolError("first message is %c, expected M", message.marker))
+		return nil, nil, s.fail(newWebSocketProtocolError("first message is %c, expected M", message.marker))
 	}
-	metadata, decodeErr := websocketDecodeMetadata(message.buffer.Bytes(), true)
+	metadata, keys, decodeErr := websocketDecodeMetadata(message.buffer.Bytes(), true)
 	if decodeErr != nil {
-		return nil, s.fail(decodeErr)
+		return nil, nil, s.fail(decodeErr)
 	}
-	return metadata, nil
+	return metadata, keys, nil
 }
 
 // fail records err as the RPC's cause, which finish writes in S.
@@ -369,9 +374,11 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 		return
 	}
 	hijacker := &websocketHijacker{ResponseWriter: responseWriter}
-	// Accept checks the Origin and writes 403 for a cross-origin handshake.
+	// Accept checks the Origin and writes 403 for a cross-origin handshake
+	// that isn't allowed. Its OriginPatterns are globs, so they aren't used.
 	conn, err := websocket.Accept(hijacker, request, &websocket.AcceptOptions{
-		Subprotocols: []string{subprotocol},
+		Subprotocols:       []string{subprotocol},
+		InsecureSkipVerify: websocketIsAllowedOrigin(request.Header, opts.websocketAllowedOrigins),
 	})
 	if err != nil {
 		return
@@ -415,12 +422,12 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 		return
 	}
 	go stream.read(opts.readMaxBytes) //nolint:contextcheck // the stream holds ctx
-	metadata, err := stream.receiveMetadata()
+	metadata, metadataKeys, err := stream.receiveMetadata()
 	if err != nil {
 		stream.finish(ctx, err)
 		return
 	}
-	header, headerErr := websocketRequestHeader(request, metadata)
+	header, headerErr := websocketRequestHeader(request, metadata, metadataKeys, opts.websocketAllowedHeaders)
 	if headerErr != nil {
 		stream.cancel(headerErr)
 		stream.finish(ctx, headerErr)
@@ -475,25 +482,59 @@ func (h *websocketHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 // websocketRequestHeader validates the metadata and builds the RPC's
-// effective headers to present to the handler. Metadata can't replace a
-// handshake header, which a proxy may have set.
-func websocketRequestHeader(request *http.Request, metadata http.Header) (http.Header, *connect.Error) {
+// effective headers to present to the handler. A metadata key must be on
+// allowedHeaders. Its values replace the handshake headers of that name,
+// which a proxy may have set.
+func websocketRequestHeader(
+	request *http.Request,
+	metadata http.Header,
+	metadataKeys []string,
+	allowedHeaders map[string]struct{},
+) (http.Header, *connect.Error) {
+	var refusedKeys []string
+	for _, key := range metadataKeys {
+		if _, ok := allowedHeaders[key]; !ok {
+			refusedKeys = append(refusedKeys, key)
+		}
+	}
+	if len(refusedKeys) > 0 {
+		return nil, newWebSocketRefusedKeysError(refusedKeys)
+	}
 	header := make(http.Header, len(request.Header)+len(metadata)+1)
 	for key, values := range request.Header {
 		if key == "Connection" || key == "Upgrade" ||
 			strings.HasPrefix(key, "Sec-Websocket-") || strings.HasPrefix(key, "Connect-") {
 			continue
 		}
-		header[key] = values
-	}
-	header.Set(headerHost, request.Host)
-	for key, values := range metadata {
-		if _, ok := request.Header[key]; ok {
-			return nil, newWebSocketProtocolError("M message key %q is also a handshake header", strings.ToLower(key))
+		// HTTP middleware can add a handshake header in any spelling.
+		if _, ok := metadata[http.CanonicalHeaderKey(key)]; ok {
+			continue
 		}
 		header[key] = values
 	}
+	header.Set(headerHost, request.Host)
+	maps.Copy(header, metadata)
 	return header, nil
+}
+
+// newWebSocketRefusedKeysError names the keys in the order of M.
+func newWebSocketRefusedKeysError(refusedKeys []string) *connect.Error {
+	if len(refusedKeys) == 1 {
+		return newWebSocketProtocolError("M message key %q is not on the server's allow list", refusedKeys[0])
+	}
+	var more string
+	if rest := len(refusedKeys) - websocketMaxRefusedKeys; rest > 0 {
+		refusedKeys = refusedKeys[:websocketMaxRefusedKeys]
+		more = " and " + strconv.Itoa(rest) + " more"
+	}
+	quotedKeys := make([]string, len(refusedKeys))
+	for i, key := range refusedKeys {
+		quotedKeys[i] = strconv.Quote(key)
+	}
+	return newWebSocketProtocolError(
+		"M message keys %s%s are not on the server's allow list",
+		strings.Join(quotedKeys, ", "), more,
+	)
 }
 
 // websocketResponseMetadata builds M or S metadata. A client fails the call on
@@ -525,6 +566,36 @@ func websocketResponseMetadata(header *connect.Header, kind string) (http.Header
 		}
 	}
 	return metadata, err
+}
+
+// websocketIsAllowedOrigin reports whether the handshake's only Origin is on
+// allowedOrigins. Origins are compared whole, ignoring ASCII case.
+func websocketIsAllowedOrigin(header http.Header, allowedOrigins []string) bool {
+	origins := header.Values("Origin")
+	if len(origins) != 1 || !websocketIsOrigin(origins[0]) {
+		return false
+	}
+	// Both are ASCII, so EqualFold folds only ASCII.
+	return slices.ContainsFunc(allowedOrigins, func(allowedOrigin string) bool {
+		return websocketIsOrigin(allowedOrigin) && strings.EqualFold(allowedOrigin, origins[0])
+	})
+}
+
+// websocketIsOrigin reports whether origin is an ASCII scheme://host[:port].
+func websocketIsOrigin(origin string) bool {
+	scheme, host, ok := strings.Cut(origin, "://")
+	if !ok || scheme == "" || host == "" {
+		return false
+	}
+	for _, char := range scheme + host {
+		switch {
+		case 'a' <= char && char <= 'z', 'A' <= char && char <= 'Z', '0' <= char && char <= '9':
+		case strings.ContainsRune("+-.:[]_", char):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func websocketNegotiateCodec(header http.Header, codecs readOnlyCodecs) (connect.Codec, string) {
