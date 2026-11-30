@@ -47,7 +47,7 @@ import (
 
 func TestWebSocketRoundTrip(t *testing.T) {
 	t.Parallel()
-	sharedServer := newWebSocketServer(t, pingServer{checkMetadata: true})
+	sharedServer := newWebSocketServer(t, pingServer{checkMetadata: true}, connecthttp.WithWebSocketAllowedHeaders(clientHeader))
 	server := newWebSocketServer(t, &websocketPingServer{pingServer: pingServer{includeErrorDetails: true}})
 	for _, codec := range []string{connect.CodecNameProto, connect.CodecNameJSON} {
 		t.Run(codec, func(t *testing.T) {
@@ -140,7 +140,7 @@ func TestWebSocketRoundTrip(t *testing.T) {
 
 func TestWebSocketWire(t *testing.T) {
 	t.Parallel()
-	server := newWebSocketServer(t, &websocketPingServer{})
+	server := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithWebSocketAllowedHeaders("X-Test"))
 	limitedServer := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithSendMaxBytes(8), connecthttp.WithReadMaxBytes(1024))
 	readLimitServer := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithReadMaxBytes(64))
 	ignoreSendErrorServer := newWebSocketServer(t, &pluggablePingServer{
@@ -447,10 +447,20 @@ func TestWebSocketWire(t *testing.T) {
 		},
 		{
 			name: "reserved_metadata",
-			send: []websocketFrame{textFrame(`M[["x-forwarded-for","10.0.0.1"]]`), textFrame("B" + pingRequest), textFrame("C")},
+			send: []websocketFrame{textFrame(`M[["cookie","a"]]`), textFrame("B" + pingRequest), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
-				textFrame(`S{"error":{"code":"internal","message":"protocol error: M message key \"x-forwarded-for\" is reserved"}}`),
+				textFrame(`S{"error":{"code":"internal","message":"protocol error: M message key \"cookie\" is reserved"}}`),
+			},
+			wantStatus: websocket.StatusProtocolError,
+		},
+		{
+			name:   "metadata_not_on_allow_list",
+			server: readLimitServer, // has no allow list
+			send:   []websocketFrame{textFrame(`M[["x-forwarded-for","10.0.0.1"]]`), textFrame("B" + pingRequest), textFrame("C")},
+			want: []websocketFrame{
+				textFrame("M[]"),
+				textFrame(`S{"error":{"code":"internal","message":"protocol error: M message key \"x-forwarded-for\" is not on the server's allow list"}}`),
 			},
 			wantStatus: websocket.StatusProtocolError,
 		},
@@ -474,14 +484,14 @@ func TestWebSocketWire(t *testing.T) {
 			wantStatus: websocket.StatusProtocolError,
 		},
 		{
-			name:   "metadata_matches_handshake_header",
+			name:   "metadata_replaces_handshake_header",
 			header: http.Header{"X-Test": {"handshake"}},
 			send:   []websocketFrame{textFrame(`M[["x-test","metadata"]]`), textFrame("B" + pingRequest), textFrame("C")},
 			want: []websocketFrame{
-				textFrame("M[]"),
-				textFrame(`S{"error":{"code":"internal","message":"protocol error: M message key \"x-test\" is also a handshake header"}}`),
+				textFrame(`M[["x-test","metadata"]]`),
+				textFrame("B" + pingRequest),
+				textFrame(`S{"metadata":{"x-test":["metadata"]}}`),
 			},
-			wantStatus: websocket.StatusProtocolError,
 		},
 		{
 			name:   "metadata_combined_with_handshake",
@@ -979,6 +989,7 @@ func TestWebSocketClientSilentServer(t *testing.T) {
 func TestWebSocketNegotiation(t *testing.T) {
 	t.Parallel()
 	server := newWebSocketServer(t, &websocketPingServer{})
+	allowedOriginServer := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithWebSocketAllowedOrigins("https://app.example"))
 	mux := http.NewServeMux()
 	notEnabled := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(notEnabled, &websocketPingServer{})
@@ -1008,6 +1019,20 @@ func TestWebSocketNegotiation(t *testing.T) {
 			name:       "cross_origin",
 			server:     server,
 			header:     http.Header{"Origin": {"http://evil.example"}},
+			offer:      []string{"connectrpc.1+json"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:            "allowed_origin",
+			server:          allowedOriginServer,
+			header:          http.Header{"Origin": {"https://app.example"}},
+			offer:           []string{"connectrpc.1+json"},
+			wantSubprotocol: "connectrpc.1+json",
+		},
+		{
+			name:       "allowed_origin_wrong_scheme",
+			server:     allowedOriginServer,
+			header:     http.Header{"Origin": {"http://app.example"}},
 			offer:      []string{"connectrpc.1+json"},
 			wantStatus: http.StatusForbidden,
 		},
@@ -1070,14 +1095,19 @@ func TestWebSocketClientAfterEndStream(t *testing.T) {
 	client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
 		&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
 	)))
-	stream, err := client.CumSum(t.Context())
+	// The client does not reject these, and M holds only the caller's headers.
+	ctx, info := connect.NewClientContext(t.Context())
+	info.RequestHeader().Set("Forwarded", "a")
+	info.RequestHeader().Set("X-Forwarded-For", "b")
+	info.RequestHeader().Set("X-Real-Ip", "c")
+	stream, err := client.CumSum(ctx)
 	assert.Nil(t, err)
 	assert.Nil(t, stream.SendHeaders())
 	_, err = stream.Receive()
 	assert.ErrorIs(t, err, io.EOF)
 	assert.Nil(t, stream.CloseSend())
 	assert.Nil(t, stream.Close())
-	assert.Equal(t, receiveWithin(t, received, "client close"), []websocketFrame{textFrame("M[]")})
+	assert.Equal(t, receiveWithin(t, received, "client close"), []websocketFrame{textFrame(`M[["forwarded","a"],["x-forwarded-for","b"],["x-real-ip","c"]]`)})
 	assert.Equal(t, <-closeStatus, websocket.StatusNormalClosure)
 }
 
@@ -1733,6 +1763,8 @@ func TestWebSocketClientInvalidMetadata(t *testing.T) {
 		value string
 	}{
 		{name: "reserved_key", key: "Cookie", value: "a"},
+		{name: "reserved_proxy_prefix", key: "Proxy-Authorization", value: "a"},
+		{name: "reserved_sec_prefix", key: "Sec-Fetch-Site", value: "same-origin"},
 		{name: "invalid_key", key: "Bad Key", value: "a"},
 		{name: "invalid_value", key: "X-Test", value: "a\nb"},
 	}
@@ -1808,7 +1840,7 @@ func TestWebSocketClientSendAfterEnd(t *testing.T) {
 
 func TestWebSocketClientTrailerReplaces(t *testing.T) {
 	t.Parallel()
-	server := newWebSocketServer(t, &websocketPingServer{})
+	server := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithWebSocketAllowedHeaders("X-Test"))
 	prefill := func(next connect.ClientFunc) connect.ClientFunc {
 		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
 			if info, ok := connect.CallInfoForClientContext(ctx); ok {

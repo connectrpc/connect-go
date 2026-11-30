@@ -458,6 +458,8 @@ type options struct {
 	// Server-only ([NewTransport] ignores these).
 	requireConnectProtocolHeader bool
 	websocket                    bool
+	websocketAllowedHeaders      map[string]struct{} // lower-case names
+	websocketAllowedOrigins      []string
 
 	// conditional holds per-procedure option functions registered with
 	// WithConditionalOptions. They are evaluated against each spec by forSpec.

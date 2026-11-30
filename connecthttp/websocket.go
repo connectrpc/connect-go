@@ -68,11 +68,11 @@ var (
 		}
 		return table
 	}()
-	// websocketReservedKeys follows the three lists in spec Section 7.3.2.
+	// websocketReservedKeys follows the reserved names in spec Section 7.3.2.
 	//
 	//nolint:gochecknoglobals
 	websocketReservedKeys = map[string]bool{
-		// 1. Fetch forbidden request headers.
+		// Fetch forbidden request headers.
 		"accept-charset":                 true,
 		"accept-encoding":                true,
 		"access-control-request-headers": true,
@@ -97,10 +97,7 @@ var (
 		"x-http-method":                  true,
 		"x-http-method-override":         true,
 		"x-method-override":              true,
-		// 2. Infrastructure deny list.
-		"forwarded": true,
-		"x-real-ip": true,
-		// 3. Controlled by this protocol.
+		// Controlled by this protocol.
 		"content-type":     true,
 		"content-encoding": true,
 	}
@@ -123,10 +120,10 @@ var (
 // HTTP protocols. Use [WithConditionalOptions] to enable it for some
 // procedures.
 //
-// Request metadata travels in the first WebSocket message. A metadata key
-// that is also a handshake header fails the RPC. HTTP middleware sees only
-// the handshake. Authenticate RPCs in a [connect.ServerInterceptor] or in the
-// procedure.
+// Request metadata travels in the first WebSocket message. A server accepts
+// only the header names set with [WithWebSocketAllowedHeaders]. Any other
+// name fails the RPC. HTTP middleware sees only the handshake. Authenticate
+// RPCs in a [connect.ServerInterceptor] or in the procedure.
 //
 // The handshake uses HTTP/1.1. An HTTP/2-only client can't dial.
 //
@@ -143,11 +140,60 @@ func WithWebSocket() Option {
 	return websocketOption{}
 }
 
+// WithWebSocketAllowedHeaders sets the header names a WebSocket client may
+// send in its Leading-Metadata message, the first WebSocket message. It
+// doesn't affect the headers of the handshake request.
+//
+// The list is empty by default. Names are exact and case-insensitive. Reserved
+// names, such as Cookie or any Connect- name, are never accepted.
+//
+// A listed name's values replace the handshake headers of that name. Don't
+// list a header that a proxy sets to convey identity. A client could forge
+// it.
+//
+// The option replaces any previously configured list.
+func WithWebSocketAllowedHeaders(names ...string) Option {
+	return websocketAllowedHeadersOption(names)
+}
+
+// WithWebSocketAllowedOrigins sets the origins that may open a WebSocket
+// from another origin. The list is empty by default. Same-origin handshakes
+// and handshakes without an Origin header are always accepted.
+//
+// An entry is an origin as in CORS, such as https://example.com. It is compared
+// with the Origin header as a whole, including the scheme and the port,
+// ignoring case. There are no wildcards, and null is never accepted.
+//
+// The option replaces any previously configured list.
+func WithWebSocketAllowedOrigins(origins ...string) Option {
+	return websocketAllowedOriginsOption(origins)
+}
+
 type websocketOption struct{}
 
 func (websocketOption) apply(opts *options) {
 	opts.protocol = protocolNameWebSocket
 	opts.websocket = true
+}
+
+type websocketAllowedHeadersOption []string
+
+func (o websocketAllowedHeadersOption) apply(opts *options) {
+	allowedHeaders := make(map[string]struct{}, len(o))
+	for _, name := range o {
+		// A token is ASCII, so ToLower folds only ASCII.
+		if !websocketIsMetadataKey(name) {
+			continue
+		}
+		allowedHeaders[strings.ToLower(name)] = struct{}{}
+	}
+	opts.websocketAllowedHeaders = allowedHeaders
+}
+
+type websocketAllowedOriginsOption []string
+
+func (o websocketAllowedOriginsOption) apply(opts *options) {
+	opts.websocketAllowedOrigins = slices.Clone(o)
 }
 
 // websocketReadMessage reads a whole message into dst. It reuses dst where
@@ -222,22 +268,24 @@ func websocketAppendJSON(buffer *bytes.Buffer, value any) error {
 	return nil
 }
 
-func websocketDecodeMetadata(payload []byte, fromClient bool) (http.Header, *connect.Error) {
+// websocketDecodeMetadata also returns the keys in the order of the message.
+func websocketDecodeMetadata(payload []byte, fromClient bool) (http.Header, []string, *connect.Error) {
 	// encoding/json decodes a JSON null into a string as "".
 	var entries [][]*string
 	if err := json.Unmarshal(payload, &entries); err != nil {
-		return nil, newWebSocketProtocolError("M message is not an array of string arrays: %v", err)
+		return nil, nil, newWebSocketProtocolError("M message is not an array of string arrays: %v", err)
 	}
 	if entries == nil {
-		return nil, newWebSocketProtocolError("M message is null, expected an array")
+		return nil, nil, newWebSocketProtocolError("M message is null, expected an array")
 	}
 	header := make(http.Header, len(entries))
+	keys := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if len(entry) < 2 {
-			return nil, newWebSocketProtocolError("M message entry needs a key and at least one value")
+			return nil, nil, newWebSocketProtocolError("M message entry needs a key and at least one value")
 		}
 		if slices.Contains(entry, nil) {
-			return nil, newWebSocketProtocolError("M message entry has a null element")
+			return nil, nil, newWebSocketProtocolError("M message entry has a null element")
 		}
 		key := *entry[0]
 		values := make([]string, len(entry)-1)
@@ -245,15 +293,16 @@ func websocketDecodeMetadata(payload []byte, fromClient bool) (http.Header, *con
 			values[i] = websocketTrimMetadataValue(*value)
 		}
 		if err := websocketValidateMetadata(key, values, fromClient); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		canonical := http.CanonicalHeaderKey(key)
 		if _, ok := header[canonical]; ok {
-			return nil, newWebSocketProtocolError("M message has key %q more than once", key)
+			return nil, nil, newWebSocketProtocolError("M message has key %q more than once", key)
 		}
 		header[canonical] = values
+		keys = append(keys, key)
 	}
-	return header, nil
+	return header, keys, nil
 }
 
 func websocketValidateMetadata(key string, values []string, fromClient bool) *connect.Error {
@@ -295,11 +344,11 @@ func websocketValidateTrailer(key string, values []string) *connect.Error {
 	return nil
 }
 
-// websocketIsReservedKey follows the three lists in spec Section 7.3.2.
+// websocketIsReservedKey follows the reserved names in spec Section 7.3.2.
 func websocketIsReservedKey(key string) bool {
 	return websocketReservedKeys[key] ||
 		strings.HasPrefix(key, "proxy-") || strings.HasPrefix(key, "sec-") ||
-		strings.HasPrefix(key, "x-forwarded-") || strings.HasPrefix(key, "connect-")
+		strings.HasPrefix(key, "connect-")
 }
 
 func websocketIsMetadataKey(key string) bool {
