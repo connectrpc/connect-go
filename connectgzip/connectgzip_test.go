@@ -72,129 +72,65 @@ func TestCloseHalfConsumed(t *testing.T) {
 	}
 }
 
-// TestUseAfterClose verifies closed writers and readers reject further
-// use instead of corrupting pooled state.
 func TestUseAfterClose(t *testing.T) {
 	t.Parallel()
 	comp := connectgzip.New()
-
-	var buf bytes.Buffer
-	writer, err := comp.Compress(&buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := writer.Write([]byte("x")); err == nil {
-		t.Fatal("Write after Close succeeded")
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatalf("second Close returned %v", err)
-	}
-
-	reader, err := comp.Decompress(bytes.NewReader(buf.Bytes()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reader.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reader.Read(make([]byte, 1)); err == nil {
-		t.Fatal("Read after Close succeeded")
-	}
-}
-
-// TestUseAfterCloseAfterPoolReuse verifies that stale handles stay closed
-// after the underlying gzip writer or reader is recycled to another caller.
-func TestUseAfterCloseAfterPoolReuse(t *testing.T) {
-	t.Parallel()
-	t.Run("writer", func(t *testing.T) {
-		t.Parallel()
-		comp := connectgzip.New()
-		for range 8 {
-			var buf1, buf2 bytes.Buffer
-			writer1, err := comp.Compress(&buf1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := writer1.Write([]byte("first")); err != nil {
-				t.Fatal(err)
-			}
-			if err := writer1.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			writer2, err := comp.Compress(&buf2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := writer2.Write([]byte("second")); err != nil {
-				t.Fatal(err)
-			}
-
-			if _, err := writer1.Write([]byte("stale")); err == nil {
-				t.Fatal("stale writer Write succeeded after pool reuse")
-			}
-			flusher1, ok := writer1.(interface{ Flush() error })
-			if !ok {
-				t.Fatal("writer does not implement Flush")
-			}
-			if err := flusher1.Flush(); err == nil {
-				t.Fatal("stale writer Flush succeeded after pool reuse")
-			}
-			if err := writer1.Close(); err != nil {
-				t.Fatalf("stale writer second Close returned %v", err)
-			}
-
-			if _, err := writer2.Write([]byte("-tail")); err != nil {
-				t.Fatalf("active writer Write failed after stale Close: %v", err)
-			}
-			if err := writer2.Close(); err != nil {
-				t.Fatalf("active writer Close failed: %v", err)
-			}
-			if got := decompress(t, comp, buf2.Bytes()); string(got) != "second-tail" {
-				t.Fatalf("active writer output = %q, want %q", got, "second-tail")
-			}
+	// The race detector makes sync.Pool drop some Puts, so repeat to make
+	// reuse likely.
+	for range 8 {
+		var buf bytes.Buffer
+		writer, err := comp.Compress(io.Discard)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
-
-	t.Run("reader", func(t *testing.T) {
-		t.Parallel()
-		comp := connectgzip.New()
-		compressed1 := compress(t, comp, []byte("alpha"))
-		compressed2 := compress(t, comp, []byte("bravo-payload"))
-		for range 8 {
-			reader1, err := comp.Decompress(bytes.NewReader(compressed1))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := reader1.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			reader2, err := comp.Decompress(bytes.NewReader(compressed2))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := reader1.Read(make([]byte, 4)); err == nil {
-				t.Fatal("stale reader Read succeeded after pool reuse")
-			}
-			if err := reader1.Close(); err != nil {
-				t.Fatalf("stale reader second Close returned %v", err)
-			}
-			got, err := io.ReadAll(reader2)
-			if err != nil {
-				t.Fatalf("active reader ReadAll failed after stale Close: %v", err)
-			}
-			if string(got) != "bravo-payload" {
-				t.Fatalf("active reader output = %q, want %q", got, "bravo-payload")
-			}
-			if err := reader2.Close(); err != nil {
-				t.Fatalf("active reader Close failed: %v", err)
-			}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
 		}
-	})
+		live, err := comp.Compress(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write([]byte("x")); err == nil {
+			t.Fatal("Write after Close succeeded")
+		}
+		if flusher, ok := writer.(interface{ Flush() error }); !ok || flusher.Flush() == nil {
+			t.Fatal("Flush after Close succeeded")
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatalf("second Close returned %v", err)
+		}
+		if _, err := live.Write([]byte("live")); err != nil {
+			t.Fatal(err)
+		}
+		if err := live.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reader, err := comp.Decompress(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		liveReader, err := comp.Decompress(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reader.Read(make([]byte, 1)); err == nil {
+			t.Fatal("Read after Close succeeded")
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatalf("second Close returned %v", err)
+		}
+		got, err := io.ReadAll(liveReader)
+		if err != nil || string(got) != "live" {
+			t.Fatalf("live reader got %q, %v", got, err)
+		}
+		if err := liveReader.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // TestStreamingDecompressStopsEarly verifies that a bounded consumer can

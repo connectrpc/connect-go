@@ -31,8 +31,6 @@ var (
 	_ interface{ Flush() error } = (*compressWriter)(nil)
 )
 
-// errClosed is returned when a recycled writer or reader is used after
-// Close.
 var errClosed = errors.New("connectgzip: use after Close")
 
 // Option configures a [Compressor].
@@ -66,8 +64,8 @@ func New(opts ...Option) *Compressor {
 // Name returns "gzip".
 func (c *Compressor) Name() string { return connect.CompressionNameGzip }
 
-// Compress returns a pooled writer that gzip-encodes everything written
-// to it onto dst. Close flushes the gzip stream and recycles the underlying
+// Compress returns a writer that gzip-encodes everything written to it
+// onto dst. Close flushes the gzip stream and recycles the underlying
 // writer. The writer also implements Flush() error, like [gzip.Writer.Flush].
 func (c *Compressor) Compress(dst io.Writer) (io.WriteCloser, error) {
 	if gzWriter, ok := c.writers.Get().(*gzip.Writer); ok {
@@ -81,10 +79,10 @@ func (c *Compressor) Compress(dst io.Writer) (io.WriteCloser, error) {
 	return &compressWriter{compressor: c, writer: gzWriter}, nil
 }
 
-// Decompress returns a pooled reader yielding the gzip-decoded form of
-// src. The gzip header is read from src before Decompress returns. Close
-// recycles the underlying reader without closing src. It is safe to close a
-// reader that was not fully consumed.
+// Decompress returns a reader yielding the gzip-decoded form of src. The gzip
+// header is read from src before Decompress returns. Close recycles the
+// underlying reader without closing src. It is safe to close a reader that was
+// not fully consumed.
 func (c *Compressor) Decompress(src io.Reader) (io.ReadCloser, error) {
 	if gzReader, ok := c.readers.Get().(*gzip.Reader); ok {
 		if err := gzReader.Reset(src); err != nil {
@@ -104,10 +102,6 @@ type optionFunc func(*Compressor)
 
 func (f optionFunc) apply(c *Compressor) { f(c) }
 
-// compressWriter wraps a pooled [*gzip.Writer]. Close detaches the writer and
-// returns it to the owning [Compressor]'s pool. The gzip writer is not reset on
-// Close: Compress resets it onto the next destination, so resetting here would
-// reinitialize the deflate state twice per payload.
 type compressWriter struct {
 	compressor *Compressor
 	writer     *gzip.Writer
@@ -148,10 +142,6 @@ func (w *compressWriter) Close() error {
 	return nil
 }
 
-// decompressReader wraps a pooled [*gzip.Reader]. Close detaches the reader and
-// returns it to the owning [Compressor]'s pool. Reset on the next Decompress
-// fully reinitializes the inflate state, so a half-consumed reader is safe to
-// recycle.
 type decompressReader struct {
 	compressor *Compressor
 	reader     *gzip.Reader
