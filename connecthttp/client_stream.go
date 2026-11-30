@@ -87,6 +87,18 @@ func (s *connectUnaryClientStream) CloseSend() error {
 	return toRemoteError(s.conn.CloseRequest())
 }
 
+// ReceiveHeaders waits for the response headers without reading the response
+// message. See [connect.ClientStream] for this optional method's contract.
+func (s *connectUnaryClientStream) ReceiveHeaders() error {
+	if err := s.conn.awaitResponseHeader(); err != nil {
+		return err // io.EOF, or errRequestNotSent, which is remote
+	}
+	if s.info != nil {
+		fromHTTPHeader(s.info.ResponseHeader(), s.conn.ResponseHeader())
+	}
+	return nil
+}
+
 func (s *connectUnaryClientStream) Receive(dst any) error {
 	if s.rxEnd {
 		return io.EOF
@@ -163,6 +175,19 @@ func (s *connectStreamingClientStream) Send(msg any) error {
 func (s *connectStreamingClientStream) CloseSend() error {
 	s.flushHeader()
 	return toRemoteError(s.conn.CloseRequest())
+}
+
+// ReceiveHeaders waits for the response headers without reading a response
+// message. See [connect.ClientStream] for this optional method's contract.
+func (s *connectStreamingClientStream) ReceiveHeaders() error {
+	if err := s.conn.awaitResponseHeader(); err != nil {
+		return err // io.EOF, or errRequestNotSent, which is remote
+	}
+	if !s.syncedHeader && s.info != nil {
+		fromHTTPHeader(s.info.ResponseHeader(), s.conn.ResponseHeader())
+		s.syncedHeader = true
+	}
+	return nil
 }
 
 func (s *connectStreamingClientStream) Receive(dst any) error {

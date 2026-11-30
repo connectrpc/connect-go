@@ -441,6 +441,38 @@ type Spec struct {
 // The stream does not expose [Spec] or [CallInfo]. The Spec is passed
 // alongside the stream into [ClientFunc], and the CallInfo is reached through
 // ctx via [CallInfoForClientContext].
+//
+// Implementations may also provide the following optional methods. They are
+// not part of the interface, so callers discover them with type assertions.
+//
+//	ReceiveHeaders() error
+//
+// ReceiveHeaders blocks until the response headers arrive, without waiting for
+// a response message. It then makes the headers available on
+// [CallInfo.ResponseHeader]. It is idempotent. It is a receive-side operation,
+// so do not call it concurrently with Receive.
+//
+// ReceiveHeaders doesn't send the request. If the request hasn't been sent,
+// ReceiveHeaders returns a FailedPrecondition error. This error reports
+// misuse of the stream, not the outcome of the RPC.
+//
+// If the RPC ends before the response headers arrive, ReceiveHeaders returns
+// io.EOF. Check for it with errors.Is. Then call Receive to get the outcome of
+// the RPC.
+//
+//	Unwrap() ClientStream
+//
+// Unwrap returns the stream that a wrapper delegates to, such as the stream a
+// [ClientInterceptor] wraps. Callers looking for an optional method follow
+// Unwrap until they find a stream that implements it.
+//
+// A transport's client streams should implement ReceiveHeaders. Streams that
+// wrap another stream should implement Unwrap, so that callers can reach
+// ReceiveHeaders through interceptors.
+//
+// Without ReceiveHeaders, a caller must use Receive, which waits for both the
+// headers and the first response message. That can deadlock a bidi stream if
+// the server waits for a request message before it responds.
 type ClientStream interface {
 	// SendHeaders flushes the request headers and opens the stream without
 	// sending a request message. The first Send or Receive does this
@@ -527,7 +559,8 @@ type ServerFunc func(ctx context.Context, spec Spec, stream ServerStream) error
 // [Transport] and the stream. To observe or modify messages, interceptors call
 // next and wrap the returned [ClientStream]. To observe the end of the RPC,
 // wrap both Close and Receive: streaming callers may finish at [io.EOF]
-// without calling Close.
+// without calling Close. Stream wrappers should implement Unwrap, so callers
+// can reach optional [ClientStream] methods.
 //
 // [NewClient] applies the chain when the client is constructed, so the
 // interceptor function runs once, not once per RPC. Keep per-RPC state in the

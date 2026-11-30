@@ -55,6 +55,12 @@ var (
 	errNotModified = errors.New("not modified")
 	// errNotModifiedClient wraps ErrNotModified for use client-side.
 	errNotModifiedClient = fmt.Errorf("HTTP 304: %w", errNotModified)
+	// errRequestNotSent is returned when a client stream waits for response
+	// headers before its request has been sent.
+	errRequestNotSent = connect.NewError(
+		connect.CodeFailedPrecondition,
+		"connecthttp: cannot receive headers before the request is sent",
+	).WithRemote()
 )
 
 // NewNotModifiedError indicates that the requested resource hasn't changed. It

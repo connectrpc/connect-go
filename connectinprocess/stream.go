@@ -24,6 +24,13 @@ import (
 	"connectrpc.com/connect/v2"
 )
 
+// errRequestNotSent is returned when a client stream waits for response headers
+// before its request has been sent.
+var errRequestNotSent = connect.NewError(
+	connect.CodeFailedPrecondition,
+	"connectinprocess: cannot receive headers before the request is sent",
+).WithRemote()
+
 // streamPair wires the client and server halves of an in-process RPC
 // together. The server runs on its own goroutine, started by the client's
 // first SendHeaders, Send, or Receive.
@@ -50,6 +57,12 @@ type streamPair struct {
 	readEnd    bool        // the client has read the end of the response pipe
 	stopWake   func() bool // releases the context.AfterFunc that wakes waiters
 	headerSent bool
+	// headerAtEnd reports whether the headers were flushed only when the server
+	// returned. In that case, the RPC ended before the server sent any headers.
+	headerAtEnd bool
+	// headerCond wakes a client waiting in ReceiveHeaders. It is separate from
+	// the pipes' conds so flushing headers doesn't wake message waiters.
+	headerCond sync.Cond
 	serverErr  error
 }
 
@@ -69,6 +82,7 @@ func (p *streamPair) dispatch() {
 		defer p.mu.Unlock()
 		p.request.cond.Broadcast()
 		p.response.cond.Broadcast()
+		p.headerCond.Broadcast()
 	})
 	go p.run()
 }
@@ -81,6 +95,7 @@ func (p *streamPair) run() {
 		if r := recover(); r != nil {
 			p.serverErr = connect.Errorf(connect.CodeInternal, "panic in server: %v", r)
 		}
+		p.headerAtEnd = !p.headerSent
 		p.flushHeaders()
 		if p.clientInfo != nil {
 			syncHeader(p.clientInfo.ResponseTrailer(), p.serverInfo.ResponseTrailer())
@@ -93,12 +108,14 @@ func (p *streamPair) run() {
 
 // flushHeaders copies the response headers to the client once, as the
 // server's first Send or SendHeaders puts them on the wire. Later changes to
-// the server's headers are not sent. The caller must hold mu.
+// the server's headers are not sent. It wakes a client waiting in
+// ReceiveHeaders. The caller must hold mu.
 func (p *streamPair) flushHeaders() {
 	if p.headerSent {
 		return
 	}
 	p.headerSent = true
+	p.headerCond.Broadcast()
 	if p.clientInfo != nil {
 		syncHeader(p.clientInfo.ResponseHeader(), p.serverInfo.ResponseHeader())
 	}
@@ -215,6 +232,7 @@ func newClientStream(ctx context.Context, t *transport, spec connect.Spec) *clie
 	stream.server.p = &stream.streamPair
 	stream.request.cond.L = &stream.mu
 	stream.response.cond.L = &stream.mu
+	stream.headerCond.L = &stream.mu
 	if stream.clientInfo != nil {
 		stream.clientInfo.Spec = spec
 	}
@@ -235,6 +253,27 @@ func (s *clientStream) CloseSend() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.request.close()
+	return nil
+}
+
+// ReceiveHeaders waits until the server sends its response headers, without
+// waiting for a response message. See [connect.ClientStream] for this optional
+// method's contract.
+func (s *clientStream) ReceiveHeaders() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started {
+		return errRequestNotSent
+	}
+	for !s.headerSent {
+		if s.ctx.Err() != nil {
+			return io.EOF // Receive reports the cancellation.
+		}
+		s.headerCond.Wait()
+	}
+	if s.headerAtEnd {
+		return io.EOF
+	}
 	return nil
 }
 
