@@ -110,14 +110,9 @@ func (g *protocolGRPC) NewHandler(params *protocolHandlerParams) protocolHandler
 
 // NewClient implements protocol, so it must return an interface.
 func (g *protocolGRPC) NewClient(params *protocolClientParams) (protocolClient, error) {
-	peer := newPeerForURL(params.URL, connect.ProtocolNameGRPC)
-	if g.web {
-		peer = newPeerForURL(params.URL, connect.ProtocolNameGRPCWeb)
-	}
 	return &grpcClient{
 		protocolClientParams: *params,
 		web:                  g.web,
-		peer:                 peer,
 	}, nil
 }
 
@@ -245,12 +240,7 @@ func (g *grpcHandler) NewConn(
 type grpcClient struct {
 	protocolClientParams
 
-	web  bool
-	peer peer
-}
-
-func (g *grpcClient) Peer() peer {
-	return g.peer
+	web bool
 }
 
 func (g *grpcClient) WriteRequestHeader(_ connect.StreamType, header http.Header) {
@@ -282,116 +272,60 @@ func (g *grpcClient) WriteRequestHeader(_ connect.StreamType, header http.Header
 	}
 }
 
-func (g *grpcClient) NewConn(
-	ctx context.Context,
-	spec connect.Spec,
-	header http.Header,
-) streamingClientConn {
-	if deadline, ok := ctx.Deadline(); ok {
+func (g *grpcClient) NewConn(stream *clientStream, _ connect.Spec) clientConn {
+	if deadline, ok := stream.ctx.Deadline(); ok {
 		encodedDeadline := grpcEncodeTimeout(time.Until(deadline))
-		header[grpcHeaderTimeout] = []string{encodedDeadline}
+		stream.request.Header[grpcHeaderTimeout] = []string{encodedDeadline}
 	}
-	duplexCall := newDuplexHTTPCall(
-		ctx,
-		g.HTTPClient,
-		g.URL,
-		spec.StreamType,
-		header,
-	)
-	info, ok := connect.CallInfoForClientContext(ctx)
-	var sendStats, receiveStats *connect.MessageStats
-	if ok {
-		sendStats, receiveStats = &info.SendStats, &info.ReceiveStats
-	}
+	info := stream.info
 	conn := &grpcClientConn{
-		spec:             spec,
-		peer:             g.Peer(),
-		info:             info,
-		duplexCall:       duplexCall,
+		stream:           stream,
 		compressionPools: g.CompressionPools,
 		protobuf:         g.Protobuf,
 		marshaler: grpcMarshaler{
 			envelopeWriter: envelopeWriter{
-				ctx:              ctx,
-				sender:           duplexCall,
+				ctx:              stream.ctx,
+				sender:           clientSender{stream: stream},
 				compressionPool:  g.CompressionPools.Get(g.CompressionName),
 				codec:            g.Codec,
 				compressMinBytes: g.CompressMinBytes,
 				sendMaxBytes:     g.SendMaxBytes,
-				stats:            sendStats,
+				stats:            &info.SendStats,
 			},
 		},
 		unmarshaler: grpcUnmarshaler{
 			envelopeReader: envelopeReader{
-				ctx:          ctx,
-				reader:       duplexCall,
+				ctx:          stream.ctx,
+				reader:       stream,
 				codec:        g.Codec,
 				readMaxBytes: g.ReadMaxBytes,
-				stats:        receiveStats,
+				stats:        &info.ReceiveStats,
 			},
+			web: g.web,
 		},
-		responseHeader:  make(http.Header),
-		responseTrailer: make(http.Header),
 	}
-	duplexCall.SetValidateResponse(conn.validateResponse)
-	if g.web {
-		conn.unmarshaler.web = true
-		conn.readTrailers = func(unmarshaler *grpcUnmarshaler, _ *duplexHTTPCall) http.Header {
-			return unmarshaler.WebTrailer()
-		}
-	} else {
-		conn.readTrailers = func(_ *grpcUnmarshaler, call *duplexHTTPCall) http.Header {
-			// To access HTTP trailers, we need to read the body to EOF.
-			_, _ = discard(call)
-			return call.ResponseTrailer()
-		}
-	}
-	return wrapClientConnWithCodedErrors(conn)
+	return conn
 }
 
 // grpcClientConn works for both gRPC and gRPC-Web.
 type grpcClientConn struct {
-	spec             connect.Spec
-	peer             peer
-	info             *connect.CallInfo
-	duplexCall       *duplexHTTPCall
+	stream           *clientStream
 	compressionPools readOnlyCompressionPools
 	protobuf         connect.Codec // for errors
 	marshaler        grpcMarshaler
 	unmarshaler      grpcUnmarshaler
 	responseHeader   http.Header
 	responseTrailer  http.Header
-	readTrailers     func(*grpcUnmarshaler, *duplexHTTPCall) http.Header
-}
-
-func (cc *grpcClientConn) Spec() connect.Spec {
-	return cc.spec
-}
-
-func (cc *grpcClientConn) Peer() peer {
-	return cc.peer
 }
 
 func (cc *grpcClientConn) Send(msg any) error {
 	if err := cc.marshaler.Marshal(msg); err != nil {
-		cc.duplexCall.failSend(err)
 		return err
 	}
 	return nil // must be a literal nil: nil *connect.Error is a non-nil error
 }
 
-func (cc *grpcClientConn) RequestHeader() http.Header {
-	return cc.duplexCall.Header()
-}
-
-func (cc *grpcClientConn) CloseRequest() error {
-	return cc.duplexCall.CloseWrite()
-}
-
 func (cc *grpcClientConn) Receive(msg any) error {
-	if _, err := cc.duplexCall.blockUntilResponseReady(); err != nil {
-		return err
-	}
 	err := cc.unmarshaler.Unmarshal(msg)
 	if err == nil {
 		return nil
@@ -401,12 +335,13 @@ func (cc *grpcClientConn) Receive(msg any) error {
 		// larger than the read limit. Close it so reading the trailers doesn't
 		// wait for the server, which in a full-duplex stream may be waiting on
 		// the client. Trailers already received at EOF are kept.
-		_ = cc.duplexCall.CloseRead()
+		_ = cc.stream.closeResponse()
 	}
-	mergeHeaders(
-		cc.responseTrailer,
-		cc.readTrailers(&cc.unmarshaler, cc.duplexCall),
-	)
+	if trailer := cc.readTrailers(); cc.responseTrailer == nil {
+		cc.responseTrailer = trailer
+	} else {
+		mergeHeaders(cc.responseTrailer, trailer)
+	}
 	if errors.Is(err, io.EOF) && cc.unmarshaler.bytesRead == 0 && len(cc.responseTrailer) == 0 {
 		// No body and no trailers means a trailers-only response.
 		// Note: per the specification, only the HTTP status code and Content-Type
@@ -414,6 +349,9 @@ func (cc *grpcClientConn) Receive(msg any) error {
 		// metadata. But it would be unsafe to mutate cc.responseHeader at this
 		// point. So we'll leave cc.responseHeader alone but copy the relevant
 		// metadata into cc.responseTrailer.
+		if cc.responseTrailer == nil {
+			cc.responseTrailer = make(http.Header, len(cc.responseHeader))
+		}
 		mergeHeaders(cc.responseTrailer, cc.responseHeader)
 		delHeaderCanonical(cc.responseTrailer, headerContentType)
 
@@ -437,58 +375,54 @@ func (cc *grpcClientConn) Receive(msg any) error {
 		// This is expected from a protocol perspective, but receiving trailers
 		// means that we're _not_ getting a message. For users to realize that
 		// the stream has ended, Receive must return an error.
-		_ = cc.duplexCall.CloseWrite()
+		_ = cc.stream.closeRequest()
 		return serverErr
 	}
 	// This was probably an error converting the bytes to a message or an error
 	// reading from the network. We're going to return it to the
 	// user, but we also want to close writes so Send errors out.
-	_ = cc.duplexCall.CloseWrite()
+	_ = cc.stream.closeRequest()
 	return err
 }
 
 func (cc *grpcClientConn) ResponseHeader() http.Header {
-	if cc.duplexCall.awaitResponse() {
-		return cc.responseHeader
-	}
-	return make(http.Header)
+	return cc.responseHeader
 }
 
 func (cc *grpcClientConn) ResponseTrailer() http.Header {
-	if cc.duplexCall.awaitResponse() {
-		return cc.responseTrailer
-	}
-	return make(http.Header)
-}
-
-func (cc *grpcClientConn) CloseResponse() error {
-	return cc.duplexCall.CloseRead()
-}
-
-func (cc *grpcClientConn) onRequestSend(fn func(*http.Request)) {
-	cc.duplexCall.onRequestSend = fn
-}
-
-func (cc *grpcClientConn) onResponseReceive(fn func(*http.Response)) {
-	cc.duplexCall.onResponseReceive = fn
+	return cc.responseTrailer
 }
 
 func (cc *grpcClientConn) validateResponse(response *http.Response) *connect.Error {
 	if err := grpcValidateResponse(
 		response,
-		cc.responseHeader,
 		cc.compressionPools,
 		cc.unmarshaler.web,
 		cc.marshaler.codec.Name(),
 	); err != nil {
 		return err
 	}
+	// The response is valid, so we should expose the headers.
+	cc.responseHeader = response.Header
 	compression := getHeaderCanonical(response.Header, grpcHeaderCompression)
 	cc.unmarshaler.compressionPool = cc.compressionPools.Get(compression)
-	if cc.info != nil {
-		cc.info.ResponseEncoding = encodingOrIdentity(compression)
-	}
+	cc.stream.info.ResponseEncoding = encodingOrIdentity(compression)
 	return nil
+}
+
+func (cc *grpcClientConn) readTrailers() http.Header {
+	if cc.unmarshaler.web {
+		return cc.unmarshaler.WebTrailer()
+	}
+	trailer := cc.stream.response.Trailer
+	for key, values := range trailer {
+		if len(values) == 0 {
+			// net/http adds the trailers announced in the headers without
+			// values, so drop those the server didn't send.
+			delete(trailer, key)
+		}
+	}
+	return trailer
 }
 
 type grpcHandlerConn struct {
@@ -699,7 +633,6 @@ func (u *grpcUnmarshaler) WebTrailer() http.Header {
 
 func grpcValidateResponse(
 	response *http.Response,
-	header http.Header,
 	availableCompressors readOnlyCompressionPools,
 	web bool,
 	codecName string,
@@ -727,8 +660,6 @@ func grpcValidateResponse(
 			availableCompressors.CommaSeparatedNames(),
 		)
 	}
-	// The response is valid, so we should expose the headers.
-	mergeHeaders(header, response.Header)
 	return nil
 }
 

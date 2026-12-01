@@ -20,7 +20,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 
@@ -118,8 +117,6 @@ type protocolClientParams struct {
 	CompressionPools readOnlyCompressionPools
 	Codec            connect.Codec
 	CompressMinBytes int
-	HTTPClient       HTTPClient
-	URL              *url.URL
 	ReadMaxBytes     int
 	SendMaxBytes     int
 	EnableGet        bool
@@ -133,36 +130,20 @@ type protocolClientParams struct {
 // Client is the client side of a protocol. HTTP clients typically use a single
 // protocol, codec, and compressor to send requests.
 type protocolClient interface {
-	// peer describes the server for the RPC.
-	Peer() peer
-
 	// WriteRequestHeader writes any protocol-specific request headers.
 	WriteRequestHeader(connect.StreamType, http.Header)
 
-	// NewConn constructs a StreamingClientConn for the message exchange.
-	//
-	// Implementations should assume that the supplied HTTP headers have already
-	// been populated by WriteRequestHeader. When constructing a stream for a
-	// unary call, implementations may assume that the Sender's Send and Close
-	// methods return before the Receiver's Receive or Close methods are called.
-	NewConn(context.Context, connect.Spec, http.Header) streamingClientConn
+	// NewConn constructs a clientConn for the message exchange.
+	NewConn(*clientStream, connect.Spec) clientConn
 }
 
-// streamingClientConn is the client's view of a bidirectional message exchange,
-// plus a method for registering a hook when the HTTP request is actually sent.
-type streamingClientConn interface {
-	Spec() connect.Spec
-	Peer() peer
+type clientConn interface {
 	Send(any) error
-	RequestHeader() http.Header
-	CloseRequest() error
 	Receive(any) error
 	ResponseHeader() http.Header
 	ResponseTrailer() http.Header
-	CloseResponse() error
 
-	onRequestSend(fn func(*http.Request))
-	onResponseReceive(fn func(*http.Response))
+	validateResponse(*http.Response) *connect.Error
 }
 
 // errorTranslatingHandlerConnCloser wraps a handlerConnCloser to ensure that
@@ -197,40 +178,6 @@ func (hc *errorTranslatingHandlerConnCloser) getHTTPMethod() string {
 	return http.MethodPost
 }
 
-// errorTranslatingClientConn wraps a StreamingClientConn to make sure that we always
-// return coded errors from clients.
-//
-// It's used in protocol implementations.
-type errorTranslatingClientConn struct {
-	streamingClientConn
-
-	fromWire func(error) error
-}
-
-func (cc *errorTranslatingClientConn) Send(msg any) error {
-	return cc.fromWire(cc.streamingClientConn.Send(msg))
-}
-
-func (cc *errorTranslatingClientConn) Receive(msg any) error {
-	return cc.fromWire(cc.streamingClientConn.Receive(msg))
-}
-
-func (cc *errorTranslatingClientConn) CloseRequest() error {
-	return cc.fromWire(cc.streamingClientConn.CloseRequest())
-}
-
-func (cc *errorTranslatingClientConn) CloseResponse() error {
-	return cc.fromWire(cc.streamingClientConn.CloseResponse())
-}
-
-func (cc *errorTranslatingClientConn) onRequestSend(fn func(*http.Request)) {
-	cc.streamingClientConn.onRequestSend(fn)
-}
-
-func (cc *errorTranslatingClientConn) onResponseReceive(fn func(*http.Response)) {
-	cc.streamingClientConn.onResponseReceive(fn)
-}
-
 // wrapHandlerConnWithCodedErrors ensures that we (1) scrub handler errors
 // before writing them to the network, and (2) return *Errors from all
 // exported APIs.
@@ -239,15 +186,6 @@ func wrapHandlerConnWithCodedErrors(conn handlerConnCloser) handlerConnCloser {
 		handlerConnCloser: conn,
 		toWire:            scrubHandlerError,
 		fromWire:          wrapIfUncoded,
-	}
-}
-
-// wrapClientConnWithCodedErrors ensures that we always return *Errors from
-// public APIs.
-func wrapClientConnWithCodedErrors(conn streamingClientConn) streamingClientConn {
-	return &errorTranslatingClientConn{
-		streamingClientConn: conn,
-		fromWire:            wrapIfUncoded,
 	}
 }
 

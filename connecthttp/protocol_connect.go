@@ -96,7 +96,6 @@ func (*protocolConnect) NewHandler(params *protocolHandlerParams) protocolHandle
 func (*protocolConnect) NewClient(params *protocolClientParams) (protocolClient, error) {
 	return &connectClient{
 		protocolClientParams: *params,
-		peer:                 newPeerForURL(params.URL, connect.ProtocolNameConnect),
 	}, nil
 }
 
@@ -326,12 +325,6 @@ func (h *connectHandler) NewConn(
 
 type connectClient struct {
 	protocolClientParams
-
-	peer peer
-}
-
-func (c *connectClient) Peer() peer {
-	return c.peer
 }
 
 func (c *connectClient) WriteRequestHeader(streamType connect.StreamType, header http.Header) {
@@ -363,106 +356,81 @@ func (c *connectClient) WriteRequestHeader(streamType connect.StreamType, header
 	}
 }
 
-func (c *connectClient) NewConn(
-	ctx context.Context,
-	spec connect.Spec,
-	header http.Header,
-) streamingClientConn {
-	if deadline, ok := ctx.Deadline(); ok {
+func (c *connectClient) NewConn(stream *clientStream, spec connect.Spec) clientConn {
+	if deadline, ok := stream.ctx.Deadline(); ok {
 		if encoded := connectEncodeTimeout(time.Until(deadline)); encoded != "" {
-			header[connectHeaderTimeout] = []string{encoded}
+			stream.request.Header[connectHeaderTimeout] = []string{encoded}
 		} // else effectively unbounded
 	}
-	duplexCall := newDuplexHTTPCall(ctx, c.HTTPClient, c.URL, spec.StreamType, header)
-	info, ok := connect.CallInfoForClientContext(ctx)
-	var sendStats, receiveStats *connect.MessageStats
-	if ok {
-		sendStats, receiveStats = &info.SendStats, &info.ReceiveStats
-	}
-	var conn streamingClientConn
+	info := stream.info
+	var conn clientConn
 	if spec.StreamType == connect.StreamTypeUnary {
 		unaryConn := &connectUnaryClientConn{
-			spec:             spec,
-			peer:             c.Peer(),
-			info:             info,
-			duplexCall:       duplexCall,
+			stream:           stream,
 			compressionPools: c.CompressionPools,
 			marshaler: connectUnaryRequestMarshaler{
 				connectUnaryMarshaler: connectUnaryMarshaler{
-					ctx:              ctx,
-					sender:           duplexCall,
+					ctx:              stream.ctx,
+					sender:           clientSender{stream: stream},
 					codec:            c.Codec,
 					compressMinBytes: c.CompressMinBytes,
 					compressionName:  c.CompressionName,
 					compressionPool:  c.CompressionPools.Get(c.CompressionName),
-					header:           duplexCall.Header(),
+					header:           stream.request.Header,
 					sendMaxBytes:     c.SendMaxBytes,
-					stats:            sendStats,
+					stats:            &info.SendStats,
 				},
 			},
 			unmarshaler: connectUnaryUnmarshaler{
-				ctx:          ctx,
-				reader:       duplexCall,
+				ctx:          stream.ctx,
+				reader:       stream,
 				codec:        c.Codec,
 				readMaxBytes: c.ReadMaxBytes,
-				stats:        receiveStats,
+				stats:        &info.ReceiveStats,
 			},
-			responseHeader:  make(http.Header),
-			responseTrailer: make(http.Header),
 		}
 		if spec.IdempotencyLevel == connect.IdempotencyNoSideEffects {
 			unaryConn.marshaler.enableGet = c.EnableGet
 			unaryConn.marshaler.getURLMaxBytes = c.GetURLMaxBytes
 			unaryConn.marshaler.getUseFallback = c.GetUseFallback
-			unaryConn.marshaler.duplexCall = duplexCall
+			unaryConn.marshaler.request = stream.request
 			if stableCodec, ok := c.Codec.(connect.StableCodec); ok {
 				unaryConn.marshaler.stableCodec = stableCodec
 			}
 		}
 		conn = unaryConn
-		duplexCall.SetValidateResponse(unaryConn.validateResponse)
 	} else {
-		streamingConn := &connectStreamingClientConn{
-			spec:             spec,
-			peer:             c.Peer(),
-			info:             info,
-			duplexCall:       duplexCall,
+		conn = &connectStreamingClientConn{
+			stream:           stream,
 			compressionPools: c.CompressionPools,
 			codec:            c.Codec,
 			marshaler: connectStreamingMarshaler{
 				envelopeWriter: envelopeWriter{
-					ctx:              ctx,
-					sender:           duplexCall,
+					ctx:              stream.ctx,
+					sender:           clientSender{stream: stream},
 					codec:            c.Codec,
 					compressMinBytes: c.CompressMinBytes,
 					compressionPool:  c.CompressionPools.Get(c.CompressionName),
 					sendMaxBytes:     c.SendMaxBytes,
-					stats:            sendStats,
+					stats:            &info.SendStats,
 				},
 			},
 			unmarshaler: connectStreamingUnmarshaler{
 				envelopeReader: envelopeReader{
-					ctx:          ctx,
-					reader:       duplexCall,
+					ctx:          stream.ctx,
+					reader:       stream,
 					codec:        c.Codec,
 					readMaxBytes: c.ReadMaxBytes,
-					stats:        receiveStats,
+					stats:        &info.ReceiveStats,
 				},
 			},
-			responseHeader:  make(http.Header),
-			responseTrailer: make(http.Header),
 		}
-		conn = streamingConn
-		duplexCall.SetValidateResponse(streamingConn.validateResponse)
 	}
-	return wrapClientConnWithCodedErrors(conn)
+	return conn
 }
 
 type connectUnaryClientConn struct {
-	spec             connect.Spec
-	peer             peer
-	info             *connect.CallInfo
-	duplexCall       *duplexHTTPCall
+	stream           *clientStream
 	compressionPools readOnlyCompressionPools
 	marshaler        connectUnaryRequestMarshaler
 	unmarshaler      connectUnaryUnmarshaler
@@ -470,34 +438,14 @@ type connectUnaryClientConn struct {
 	responseTrailer  http.Header
 }
 
-func (cc *connectUnaryClientConn) Spec() connect.Spec {
-	return cc.spec
-}
-
-func (cc *connectUnaryClientConn) Peer() peer {
-	return cc.peer
-}
-
 func (cc *connectUnaryClientConn) Send(msg any) error {
 	if err := cc.marshaler.Marshal(msg); err != nil {
-		cc.duplexCall.failSend(err)
 		return err
 	}
 	return nil // must be a literal nil: nil *connect.Error is a non-nil error
 }
 
-func (cc *connectUnaryClientConn) RequestHeader() http.Header {
-	return cc.duplexCall.Header()
-}
-
-func (cc *connectUnaryClientConn) CloseRequest() error {
-	return cc.duplexCall.CloseWrite()
-}
-
 func (cc *connectUnaryClientConn) Receive(msg any) error {
-	if _, err := cc.duplexCall.blockUntilResponseReady(); err != nil {
-		return err
-	}
 	if err := cc.unmarshaler.Unmarshal(msg); err != nil {
 		return err
 	}
@@ -505,42 +453,27 @@ func (cc *connectUnaryClientConn) Receive(msg any) error {
 }
 
 func (cc *connectUnaryClientConn) ResponseHeader() http.Header {
-	if cc.duplexCall.awaitResponse() {
-		return cc.responseHeader
-	}
-	return make(http.Header)
+	return cc.responseHeader
 }
 
 func (cc *connectUnaryClientConn) ResponseTrailer() http.Header {
-	if cc.duplexCall.awaitResponse() {
-		return cc.responseTrailer
-	}
-	return make(http.Header)
-}
-
-func (cc *connectUnaryClientConn) CloseResponse() error {
-	return cc.duplexCall.CloseRead()
-}
-
-func (cc *connectUnaryClientConn) onRequestSend(fn func(*http.Request)) {
-	cc.duplexCall.onRequestSend = fn
-}
-
-func (cc *connectUnaryClientConn) onResponseReceive(fn func(*http.Response)) {
-	cc.duplexCall.onResponseReceive = fn
+	return cc.responseTrailer
 }
 
 func (cc *connectUnaryClientConn) validateResponse(response *http.Response) *connect.Error {
-	for k, v := range response.Header {
-		if !strings.HasPrefix(k, connectUnaryTrailerPrefix) {
-			cc.responseHeader[k] = v
-			continue
+	for key, values := range response.Header {
+		if name, ok := strings.CutPrefix(key, connectUnaryTrailerPrefix); ok {
+			if cc.responseTrailer == nil {
+				cc.responseTrailer = make(http.Header)
+			}
+			cc.responseTrailer[name] = values
+			delete(response.Header, key)
 		}
-		cc.responseTrailer[k[len(connectUnaryTrailerPrefix):]] = v
 	}
+	cc.responseHeader = response.Header
 	if err := connectValidateUnaryResponseContentType(
 		cc.marshaler.codec.Name(),
-		cc.duplexCall.Method(),
+		cc.stream.request.Method,
 		response.StatusCode,
 		response.Status,
 		getHeaderCanonical(response.Header, headerContentType),
@@ -559,9 +492,7 @@ func (cc *connectUnaryClientConn) validateResponse(response *http.Response) *con
 		)
 	}
 	cc.unmarshaler.compressionPool = cc.compressionPools.Get(compression)
-	if cc.info != nil {
-		cc.info.ResponseEncoding = encodingOrIdentity(compression)
-	}
+	cc.stream.info.ResponseEncoding = encodingOrIdentity(compression)
 	if response.StatusCode != http.StatusOK {
 		return cc.unmarshalResponseError(response)
 	}
@@ -597,10 +528,7 @@ func (cc *connectUnaryClientConn) unmarshalResponseError(response *http.Response
 }
 
 type connectStreamingClientConn struct {
-	spec             connect.Spec
-	peer             peer
-	info             *connect.CallInfo
-	duplexCall       *duplexHTTPCall
+	stream           *clientStream
 	compressionPools readOnlyCompressionPools
 	codec            connect.Codec
 	marshaler        connectStreamingMarshaler
@@ -609,46 +537,30 @@ type connectStreamingClientConn struct {
 	responseTrailer  http.Header
 }
 
-func (cc *connectStreamingClientConn) Spec() connect.Spec {
-	return cc.spec
-}
-
-func (cc *connectStreamingClientConn) Peer() peer {
-	return cc.peer
-}
-
 func (cc *connectStreamingClientConn) Send(msg any) error {
 	if err := cc.marshaler.Marshal(msg); err != nil {
-		cc.duplexCall.failSend(err)
 		return err
 	}
 	return nil // must be a literal nil: nil *connect.Error is a non-nil error
 }
 
-func (cc *connectStreamingClientConn) RequestHeader() http.Header {
-	return cc.duplexCall.Header()
-}
-
-func (cc *connectStreamingClientConn) CloseRequest() error {
-	return cc.duplexCall.CloseWrite()
-}
-
 func (cc *connectStreamingClientConn) Receive(msg any) error {
-	if _, err := cc.duplexCall.blockUntilResponseReady(); err != nil {
-		return err
-	}
 	err := cc.unmarshaler.Unmarshal(msg)
 	if err == nil {
 		return nil
 	}
 	// See if the server sent an explicit error in the end-of-stream message.
-	mergeHeaders(cc.responseTrailer, cc.unmarshaler.Trailer())
+	if trailer := cc.unmarshaler.Trailer(); cc.responseTrailer == nil {
+		cc.responseTrailer = trailer
+	} else {
+		mergeHeaders(cc.responseTrailer, trailer)
+	}
 	if serverErr := cc.unmarshaler.EndStreamError(); serverErr != nil {
 		// This is expected from a protocol perspective, but receiving an
 		// end-of-stream message means that we're _not_ getting a regular message.
 		// For users to realize that the stream has ended, Receive must return an
 		// error.
-		_ = cc.duplexCall.CloseWrite()
+		_ = cc.stream.closeRequest()
 		return serverErr
 	}
 	// If the error is EOF but not from a last message, we want to return
@@ -660,34 +572,16 @@ func (cc *connectStreamingClientConn) Receive(msg any) error {
 	// converting the bytes to a message, an error reading from the network, or
 	// just an EOF. We're going to return it to the user, but we also want to
 	// close the writer so Send errors out.
-	_ = cc.duplexCall.CloseWrite()
+	_ = cc.stream.closeRequest()
 	return err
 }
 
 func (cc *connectStreamingClientConn) ResponseHeader() http.Header {
-	if cc.duplexCall.awaitResponse() {
-		return cc.responseHeader
-	}
-	return make(http.Header)
+	return cc.responseHeader
 }
 
 func (cc *connectStreamingClientConn) ResponseTrailer() http.Header {
-	if cc.duplexCall.awaitResponse() {
-		return cc.responseTrailer
-	}
-	return make(http.Header)
-}
-
-func (cc *connectStreamingClientConn) CloseResponse() error {
-	return cc.duplexCall.CloseRead()
-}
-
-func (cc *connectStreamingClientConn) onRequestSend(fn func(*http.Request)) {
-	cc.duplexCall.onRequestSend = fn
-}
-
-func (cc *connectStreamingClientConn) onResponseReceive(fn func(*http.Response)) {
-	cc.duplexCall.onResponseReceive = fn
+	return cc.responseTrailer
 }
 
 func (cc *connectStreamingClientConn) validateResponse(response *http.Response) *connect.Error {
@@ -696,7 +590,7 @@ func (cc *connectStreamingClientConn) validateResponse(response *http.Response) 
 	}
 	if err := connectValidateStreamResponseContentType(
 		cc.codec.Name(),
-		cc.spec.StreamType,
+		cc.stream.streamType,
 		getHeaderCanonical(response.Header, headerContentType),
 	); err != nil {
 		return err
@@ -713,10 +607,8 @@ func (cc *connectStreamingClientConn) validateResponse(response *http.Response) 
 		)
 	}
 	cc.unmarshaler.compressionPool = cc.compressionPools.Get(compression)
-	if cc.info != nil {
-		cc.info.ResponseEncoding = encodingOrIdentity(compression)
-	}
-	mergeHeaders(cc.responseHeader, response.Header)
+	cc.stream.info.ResponseEncoding = encodingOrIdentity(compression)
+	cc.responseHeader = response.Header
 	return nil
 }
 
@@ -1049,7 +941,7 @@ type connectUnaryRequestMarshaler struct {
 	getURLMaxBytes int
 	getUseFallback bool
 	stableCodec    connect.StableCodec
-	duplexCall     *duplexHTTPCall
+	request        *http.Request
 }
 
 func (m *connectUnaryRequestMarshaler) Marshal(message any) *connect.Error {
@@ -1139,7 +1031,7 @@ func (m *connectUnaryRequestMarshaler) buildGetURL(data []byte, compressed bool)
 	} else {
 		appendQueryParam(&query, true, connectUnaryMessageQueryParameter, url.QueryEscape(string(data)))
 	}
-	target := *m.duplexCall.URL()
+	target := *m.request.URL
 	target.RawQuery = query.String()
 	return &target
 }
@@ -1158,8 +1050,8 @@ func (m *connectUnaryRequestMarshaler) writeWithGet(url *url.URL) {
 	delHeaderCanonical(m.header, headerContentType)
 	delHeaderCanonical(m.header, headerContentEncoding)
 	delHeaderCanonical(m.header, headerContentLength)
-	m.duplexCall.SetMethod(http.MethodGet)
-	*m.duplexCall.URL() = *url
+	m.request.Method = http.MethodGet
+	*m.request.URL = *url
 }
 
 type connectUnaryUnmarshaler struct {

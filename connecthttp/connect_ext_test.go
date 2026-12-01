@@ -4213,6 +4213,8 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 			response, err := stream.CloseAndReceive()
 			assert.NotNil(t, err)
 			assert.Nil(t, response)
+			_, repeatErr := stream.CloseAndReceive()
+			assert.Equal(t, repeatErr.Error(), err.Error())
 
 			assert.True(t, compareValues(metaValues(callInfo, "x-custom-key"), []string{"sum-error"}))
 			assert.True(t, compareValues(metaValues(callInfo, "x-header-only"), []string{"should-not-be-in-trailers"}))

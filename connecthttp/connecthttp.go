@@ -46,7 +46,7 @@ type HTTPClient interface {
 // They return zero values until the request is sent or the response arrives.
 type ClientInfo struct {
 	request  atomic.Pointer[http.Request]
-	response atomic.Pointer[clientResponseInfo]
+	response atomic.Pointer[http.Response]
 }
 
 // ClientInfoForContext returns the [*ClientInfo] carried on the client-side
@@ -91,7 +91,7 @@ func (c *ClientInfo) ResponseStatus() int {
 	if response == nil {
 		return 0
 	}
-	return response.status
+	return response.StatusCode
 }
 
 // ResponseProto is the HTTP protocol version reported on the
@@ -101,7 +101,7 @@ func (c *ClientInfo) ResponseProto() string {
 	if response == nil {
 		return ""
 	}
-	return response.proto
+	return response.Proto
 }
 
 // TLS is the TLS connection state for the response, or nil if the
@@ -111,7 +111,7 @@ func (c *ClientInfo) TLS() *tls.ConnectionState {
 	if response == nil {
 		return nil
 	}
-	return response.tls
+	return response.TLS
 }
 
 func (c *ClientInfo) loadRequest() *http.Request {
@@ -121,7 +121,7 @@ func (c *ClientInfo) loadRequest() *http.Request {
 	return c.request.Load()
 }
 
-func (c *ClientInfo) loadResponse() *clientResponseInfo {
+func (c *ClientInfo) loadResponse() *http.Response {
 	if c == nil {
 		return nil
 	}
@@ -331,14 +331,6 @@ func newUnknownMethodHandler(server *connect.Server, opts *options) http.Handler
 	})
 }
 
-// clientResponseInfo is the subset of the [http.Response] that [ClientInfo]
-// exposes.
-type clientResponseInfo struct {
-	status int
-	proto  string
-	tls    *tls.ConnectionState
-}
-
 type transport struct {
 	httpClient HTTPClient
 	options    options
@@ -355,6 +347,7 @@ type clientState struct {
 	opts          *options
 	sendCodecName string
 	client        protocolClient
+	url           *url.URL
 	err           error
 }
 
@@ -364,34 +357,20 @@ func (t *transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	if !ok {
 		ctx, info = connect.NewClientContext(ctx)
 	}
-	clientInfo := &ClientInfo{}
-	info.TransportInfo = clientInfo
+	stream := &clientStream{info: info}
+	info.TransportInfo = &stream.clientInfo
 	state := t.clientStateForSpec(spec)
 	if state.err != nil {
 		return nil, state.err
 	}
-	opts, sendCodecName, protocolClient := state.opts, state.sendCodecName, state.client
-	conn := protocolClient.NewConn(ctx, spec, make(http.Header, 8))
-	peer := conn.Peer()
+	opts, sendCodecName := state.opts, state.sendCodecName
+	stream.init(ctx, t.httpClient, state.client, state.url, spec)
 	info.Spec = spec
-	info.PeerAddr = peer.Addr
-	info.Protocol = peer.Protocol
+	info.PeerAddr = stream.url.Host
+	info.Protocol = opts.protocol
 	info.Codec = sendCodecName
 	info.RequestEncoding = encodingOrIdentity(opts.sendCompressor)
-	conn.onRequestSend(func(request *http.Request) {
-		clientInfo.request.Store(request)
-	})
-	conn.onResponseReceive(func(response *http.Response) {
-		clientInfo.response.Store(&clientResponseInfo{
-			status: response.StatusCode,
-			proto:  response.Proto,
-			tls:    response.TLS,
-		})
-	})
-	if spec.StreamType == connect.StreamTypeUnary {
-		return &connectUnaryClientStream{conn: conn, info: info, protoClient: protocolClient, streamType: spec.StreamType}, nil
-	}
-	return &connectStreamingClientStream{conn: conn, info: info, protoClient: protocolClient, streamType: spec.StreamType}, nil
+	return stream, nil
 }
 
 // clientStateForSpec returns the client state for spec. It resolves on first
@@ -428,11 +407,13 @@ func (t *transport) newClientState(spec connect.Spec) *clientState {
 	if t.baseURLErr != nil {
 		return &clientState{err: connect.Errorf(connect.CodeUnavailable, "invalid base URL: %v", t.baseURLErr)}
 	}
-	client, err := t.newProtocolClient(spec, opts)
+	client, err := newProtocolClient(opts)
 	if err != nil {
 		return &clientState{err: err}
 	}
-	return &clientState{opts: opts, sendCodecName: sendCodecName, client: client}
+	procedureURL := *t.baseURLPtr
+	procedureURL.Path = joinURLPath(t.baseURLPtr.Path, spec.Procedure)
+	return &clientState{opts: opts, sendCodecName: sendCodecName, client: client, url: &procedureURL}
 }
 
 // options holds the resolved options for a transport ([NewTransport]) or server

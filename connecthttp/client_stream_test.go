@@ -15,18 +15,14 @@
 package connecthttp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"sync"
-	"syscall"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/internal/assert"
@@ -61,39 +57,27 @@ func TestHTTPCallGetBody(t *testing.T) {
 	assert.True(t, ok)
 	transport.Protocols = clientProtos
 
-	serverURL, _ := url.Parse(server.URL)
 	errGetBodyCalled := errors.New("getBodyCalled") // sentinel error
 	caller := func(size int) error {
-		call := newDuplexHTTPCall(
-			t.Context(),
-			client,
-			serverURL,
-			connect.StreamTypeUnary,
-			http.Header{},
-		)
-		getBodyCalled := false
-		call.onRequestSend = func(*http.Request) {
-			getBody := call.request.GetBody
-			call.request.GetBody = func() (io.ReadCloser, error) {
+		var getBodyCalled bool
+		httpClient := httpClientFunc(func(request *http.Request) (*http.Response, error) {
+			getBody := request.GetBody
+			request.GetBody = func() (io.ReadCloser, error) {
 				getBodyCalled = true
 				rdcloser, err := getBody()
 				assert.Nil(t, err)
 				return rdcloser, err
 			}
-		}
-		// SetValidateResponse must be set.
-		call.SetValidateResponse(func(*http.Response) *connect.Error {
-			return nil
+			return client.Do(request)
 		})
+		stream := newRawClientStream(t.Context(), t, httpClient, server.URL, connect.StreamTypeUnary)
 		buf := bufferpool.Get()
 		defer bufferpool.Put(buf)
 		buf.Write(make([]byte, size))
-		err := call.Send(buf.Bytes())
-		assert.Nil(t, err)
-		assert.Nil(t, call.CloseWrite())
+		assert.Nil(t, stream.Send(buf.Bytes()))
+		assert.Nil(t, stream.CloseSend())
 		buf.Reset()
-		_, err = io.Copy(buf, call)
-		assert.Nil(t, err)
+		assert.Nil(t, stream.Receive(buf))
 		assert.Equal(t, buf.Len(), size)
 		if getBodyCalled {
 			return errGetBodyCalled
@@ -183,46 +167,36 @@ func TestUnaryRequestBodyAfterEarlyResponse(t *testing.T) {
 	})
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	serverURL, err := url.Parse(server.URL)
-	assert.Nil(t, err)
 
-	call := newDuplexHTTPCall(
-		t.Context(),
-		server.Client(),
-		serverURL,
-		connect.StreamTypeUnary,
-		http.Header{},
-	)
-	call.SetValidateResponse(func(*http.Response) *connect.Error { return nil })
-	err = call.Send(make([]byte, size))
-	assert.Nil(t, err)
+	stream := newRawClientStream(t.Context(), t, server.Client(), server.URL, connect.StreamTypeUnary)
+	assert.Nil(t, stream.Send(make([]byte, size)))
 	close(sent)
-	assert.Nil(t, call.CloseWrite())
-	body, err := io.ReadAll(call)
-	assert.Nil(t, err)
-	assert.Equal(t, string(body), "early")
+	assert.Nil(t, stream.CloseSend())
+	var body bytes.Buffer
+	assert.Nil(t, stream.Receive(&body))
+	assert.Equal(t, body.String(), "early")
 	assert.Equal(t, <-received, size)
 }
 
 // TestDuplexHTTPCallSendCloseWriteNoNilDeref is a regression test for a nil
-// pointer dereference in duplexHTTPCall when Send and CloseWrite are invoked
+// pointer dereference in clientStream when Send and CloseSend are invoked
 // concurrently on a client-streaming call.
 //
 // The failure mode: Send previously initialised requestBodyWriter only in
-// the branch that won the CompareAndSwap of requestSent. CloseWrite could
+// the branch that won the CompareAndSwap of requestSent. CloseSend could
 // win the same CAS first and return without ever initialising the pipe; a
 // subsequent Send then observed isFirst=false, skipped the setup, and ran
 // payload.WriteTo(d.requestBodyWriter) with requestBodyWriter == nil,
 // crashing at io.(*PipeWriter).Write.
 //
-// Concurrent Send and CloseWrite are explicitly expected to be safe (see
-// the "This runs concurrently with Write and CloseWrite" comment on
-// duplexHTTPCall.makeRequest), so the nil-deref is a bug in duplexHTTPCall.
+// Concurrent Send and CloseSend are explicitly expected to be safe (see
+// the "This runs concurrently with Send and CloseSend" comment on
+// clientStream.makeRequest), so the nil-deref is a bug in clientStream.
 //
-// With the fix, requestBodyWriter is initialised in newDuplexHTTPCall for
+// With the fix, requestBodyWriter is initialised in clientStream.init for
 // client-streaming and bidi calls and is therefore never observable as nil.
 // This test provokes the bad ordering directly by calling Send after
-// CloseWrite.
+// CloseSend.
 func TestDuplexHTTPCallSendCloseWriteNoNilDeref(t *testing.T) {
 	t.Parallel()
 	handler := http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
@@ -232,161 +206,77 @@ func TestDuplexHTTPCallSendCloseWriteNoNilDeref(t *testing.T) {
 		responseWriter.WriteHeader(http.StatusOK)
 	})
 	server := memhttptest.NewServer(t, handler)
-	serverURL, err := url.Parse(server.URL())
-	assert.Nil(t, err)
-	call := newDuplexHTTPCall(
-		t.Context(),
-		server.Client(),
-		serverURL,
-		connect.StreamTypeClient,
-		http.Header{},
-	)
-	call.SetValidateResponse(func(*http.Response) *connect.Error { return nil })
-
-	// CloseWrite wins the CAS on requestSent, so the late Send observes
-	// isFirst=false and - in the buggy implementation - reads
-	// requestBodyWriter==nil and nil-derefs. With the fix, Send reports the
-	// closed request body as io.EOF.
-	assert.Nil(t, call.CloseWrite())
-	err = call.Send([]byte{1})
+	stream := newRawClientStream(t.Context(), t, server.Client(), server.URL(), connect.StreamTypeClient)
+	assert.Nil(t, stream.CloseSend())
+	err := stream.Send([]byte{1})
 	assert.ErrorIs(t, err, io.EOF)
-	_ = call.CloseRead()
+	_ = stream.Close()
 }
 
-// TestBlockUntilResponseReadyRespectsContext is a regression test for
-// BlockUntilResponseReady not selecting on d.ctx.Done(). Go's HTTP/2
-// transport has known issues where Do() can block after context
-// cancellation (e.g. golang/go#48908, golang/go#43989). When this
-// happens, callers such as CloseAndReceive block indefinitely.
-func TestBlockUntilResponseReadyRespectsContext(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-		defer cancel()
-
-		serverURL, err := url.Parse("http://localhost:0")
-		assert.Nil(t, err)
-
-		call := newDuplexHTTPCall(
-			ctx,
-			newHangingHTTPClient(t),
-			serverURL,
-			connect.StreamTypeClient,
-			http.Header{},
-		)
-		call.SetValidateResponse(func(*http.Response) *connect.Error { return nil })
-
-		err = call.Send([]byte("hello"))
-		assert.Nil(t, err)
-		assert.Nil(t, call.CloseWrite())
-
-		<-ctx.Done()
-
-		done := make(chan error, 1)
-		go func() {
-			_, err := call.blockUntilResponseReady()
-			done <- err
-		}()
-		synctest.Wait()
-		select {
-		case err := <-done:
-			assert.NotNil(t, err)
-			assert.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(err))
-		default:
-			t.Error("BlockUntilResponseReady did not return after context expiry")
-		}
-	})
-}
-
-func TestAwaitResponseRespectsContext(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		serverURL, err := url.Parse("http://localhost:0")
-		assert.Nil(t, err)
-
-		call := newDuplexHTTPCall(
-			ctx,
-			newHangingHTTPClient(t),
-			serverURL,
-			connect.StreamTypeClient,
-			http.Header{},
-		)
-		call.SetValidateResponse(func(*http.Response) *connect.Error { return nil })
-
-		err = call.Send([]byte("hello"))
-		assert.Nil(t, err)
-		assert.Nil(t, call.CloseWrite())
-
-		cancel()
-
-		done := make(chan bool, 1)
-		go func() {
-			done <- call.awaitResponse()
-		}()
-		synctest.Wait()
-		select {
-		case ready := <-done:
-			assert.False(t, ready)
-		default:
-			t.Error("awaitResponse did not return after context cancellation")
-		}
-	})
-}
-
-func TestWriteSenderClientDisconnected(t *testing.T) {
-	t.Parallel()
-	for _, writeErr := range []error{
-		os.NewSyscallError("write", syscall.EPIPE),
-		os.NewSyscallError("write", syscall.ECONNRESET),
-		errors.New(clientDisconnectedMessage),
-		errors.New(streamClosedMessage),
-	} {
-		t.Run(writeErr.Error(), func(t *testing.T) {
-			t.Parallel()
-			sender := writeSender{writer: errWriter{writeErr}}
-			err := sender.Send([]byte("payload"))
-			assert.Equal(t, connect.CodeOf(err), connect.CodeCanceled)
-			assert.ErrorIs(t, err, writeErr)
-		})
-	}
-	t.Run("other", func(t *testing.T) {
-		t.Parallel()
-		writeErr := errors.New("other")
-		sender := writeSender{writer: errWriter{writeErr}}
-		err := sender.Send([]byte("payload"))
-		_, ok := asError(err)
-		assert.False(t, ok)
-		assert.ErrorIs(t, err, writeErr)
-	})
-}
-
-// hangingHTTPClient simulates Do() not returning promptly after context
-// cancellation, as can happen with Go's HTTP/2 transport. Do returns only
-// when the test cleans up, so the goroutine doesn't outlive a synctest
-// bubble.
-type hangingHTTPClient struct {
-	release chan struct{}
-}
-
-func newHangingHTTPClient(t *testing.T) *hangingHTTPClient {
+func newRawClientStream(
+	ctx context.Context,
+	t *testing.T,
+	httpClient HTTPClient,
+	baseURL string,
+	streamType connect.StreamType,
+) *clientStream {
 	t.Helper()
-	client := &hangingHTTPClient{release: make(chan struct{})}
-	t.Cleanup(func() { close(client.release) })
-	return client
+	transport, ok := NewTransport(httpClient, baseURL).(*transport)
+	assert.True(t, ok)
+	spec := connect.Spec{
+		StreamType: streamType,
+		Procedure:  "/test.v1.Service/Method",
+	}
+	transport.clientStateForSpec(spec).client = rawProtocolClient{}
+	stream, err := transport.NewClientStream(ctx, spec)
+	assert.Nil(t, err)
+	clientStream, ok := stream.(*clientStream)
+	assert.True(t, ok)
+	return clientStream
 }
 
-func (c *hangingHTTPClient) Do(req *http.Request) (*http.Response, error) {
-	_, _ = io.Copy(io.Discard, req.Body)
-	<-c.release
-	return nil, errors.New("hangingHTTPClient released")
+type rawProtocolClient struct{}
+
+func (rawProtocolClient) WriteRequestHeader(connect.StreamType, http.Header) {}
+
+func (rawProtocolClient) NewConn(stream *clientStream, _ connect.Spec) clientConn {
+	return &rawClientConn{stream: stream}
 }
 
-type errWriter struct {
-	err error
+type rawClientConn struct {
+	stream *clientStream
+	read   bool
 }
 
-func (w errWriter) Write([]byte) (int, error) {
-	return 0, w.err
+func (c *rawClientConn) Send(msg any) error {
+	data, _ := msg.([]byte)
+	return clientSender{stream: c.stream}.Send(data)
+}
+
+func (c *rawClientConn) Receive(msg any) error {
+	if c.read {
+		return io.EOF
+	}
+	c.read = true
+	buffer, _ := msg.(*bytes.Buffer)
+	_, err := buffer.ReadFrom(c.stream)
+	return err
+}
+
+func (c *rawClientConn) ResponseHeader() http.Header {
+	return nil
+}
+
+func (c *rawClientConn) ResponseTrailer() http.Header {
+	return nil
+}
+
+func (c *rawClientConn) validateResponse(*http.Response) *connect.Error {
+	return nil
+}
+
+type httpClientFunc func(*http.Request) (*http.Response, error)
+
+func (f httpClientFunc) Do(request *http.Request) (*http.Response, error) {
+	return f(request)
 }
