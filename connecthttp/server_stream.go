@@ -95,6 +95,22 @@ func (s *handlerStream) Send(msg any) error {
 	return s.conn.Send(msg)
 }
 
+type serverRequestBody struct {
+	request *http.Request
+}
+
+func (b serverRequestBody) Read(data []byte) (int, error) {
+	bytesRead, err := b.request.Body.Read(data)
+	if err != nil && isClientDisconnected(err) {
+		err = connect.NewError(connect.CodeCanceled, err.Error()).WithCause(err)
+	}
+	return bytesRead, err
+}
+
+func (b serverRequestBody) Close() error {
+	return b.request.Body.Close()
+}
+
 // newServerHandlerConfig builds a v1 handlerConfig for spec from the resolved
 // server options, adapting the v2 codec/compressors to the in-package types.
 func newServerHandlerConfig(spec connect.Spec, opts *options) *handlerConfig {

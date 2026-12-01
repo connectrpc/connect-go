@@ -17,6 +17,7 @@ package connecthttp
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -155,6 +156,33 @@ func TestWrapIfClientTransportError(t *testing.T) {
 	}
 }
 
+func TestWriteSenderClientDisconnected(t *testing.T) {
+	t.Parallel()
+	for _, writeErr := range []error{
+		os.NewSyscallError("write", syscall.EPIPE),
+		os.NewSyscallError("write", syscall.ECONNRESET),
+		errors.New(clientDisconnectedMessage),
+		errors.New(streamClosedMessage),
+	} {
+		t.Run(writeErr.Error(), func(t *testing.T) {
+			t.Parallel()
+			sender := writeSender{writer: errWriter{writeErr}}
+			_, err := sender.Write([]byte("payload"))
+			assert.Equal(t, connect.CodeOf(err), connect.CodeCanceled)
+			assert.ErrorIs(t, err, writeErr)
+		})
+	}
+	t.Run("other", func(t *testing.T) {
+		t.Parallel()
+		writeErr := errors.New("other")
+		sender := writeSender{writer: errWriter{writeErr}}
+		_, err := sender.Write([]byte("payload"))
+		_, ok := asError(err)
+		assert.False(t, ok)
+		assert.ErrorIs(t, err, writeErr)
+	})
+}
+
 func TestErrorTypedNil(t *testing.T) {
 	t.Parallel()
 	// The library never boxes (*connect.Error)(nil) as an error, but users
@@ -196,4 +224,12 @@ func TestErrorIs(t *testing.T) {
 	connectErr := connect.NewError(connect.CodeUnavailable, err.Error())
 	assert.False(t, errors.Is(connectErr, connect.NewError(connect.CodeUnavailable, err.Error())))
 	assert.True(t, errors.Is(connectErr, connectErr))
+}
+
+type errWriter struct {
+	err error
+}
+
+func (w errWriter) Write([]byte) (int, error) {
+	return 0, w.err
 }

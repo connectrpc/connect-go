@@ -20,7 +20,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 
@@ -62,7 +61,6 @@ var errNoTimeout = errors.New("no timeout")
 // protocol-agnostic plumbing.
 type protocol interface {
 	NewHandler(*protocolHandlerParams) protocolHandler
-	NewClient(*protocolClientParams) (protocolClient, error)
 }
 
 // HandlerParams are the arguments provided to a Protocol's NewHandler
@@ -109,17 +107,12 @@ type protocolHandler interface {
 	NewConn(http.ResponseWriter, *http.Request, *connect.CallInfo) (handlerConnCloser, bool)
 }
 
-// ClientParams are the arguments provided to a Protocol's NewClient method,
-// bundled into a struct to allow backward-compatible argument additions.
-// Protocol implementations should take care to use the supplied spec rather
-// than constructing their own, since new fields may have been added.
+// protocolClientParams are the arguments used to build a protocolClient.
 type protocolClientParams struct {
 	CompressionName  string
 	CompressionPools readOnlyCompressionPools
 	Codec            connect.Codec
 	CompressMinBytes int
-	HTTPClient       HTTPClient
-	URL              *url.URL
 	ReadMaxBytes     int
 	SendMaxBytes     int
 	EnableGet        bool
@@ -136,28 +129,15 @@ type protocolClient interface {
 	// WriteRequestHeader writes any protocol-specific request headers.
 	WriteRequestHeader(connect.StreamType, http.Header)
 
-	// NewConn constructs a StreamingClientConn for the message exchange.
-	//
-	// Implementations should assume that the supplied HTTP headers have already
-	// been populated by WriteRequestHeader. When constructing a stream for a
-	// unary call, implementations may assume that the Sender's Send and Close
-	// methods return before the Receiver's Receive or Close methods are called.
-	NewConn(context.Context, connect.Spec, http.Header) streamingClientConn
+	// NewConn constructs a clientConn for the message exchange.
+	NewConn(*clientStream, connect.Spec) clientConn
 }
 
-// streamingClientConn is the client's view of a bidirectional message exchange,
-// plus a method for registering a hook when the HTTP request is actually sent.
-type streamingClientConn interface {
-	Send(any) error
-	RequestHeader() http.Header
-	CloseRequest() error
+type clientConn interface {
+	Send(any) *connect.Error
 	Receive(any) error
-	ResponseHeader() http.Header
-	ResponseTrailer() http.Header
-	CloseResponse() error
 
-	onRequestSend(fn func(*http.Request))
-	onResponseReceive(fn func(*http.Response))
+	validateResponse(*http.Response) *connect.Error
 }
 
 // errorTranslatingHandlerConnCloser wraps a handlerConnCloser to ensure that

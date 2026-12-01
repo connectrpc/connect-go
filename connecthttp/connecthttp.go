@@ -357,29 +357,20 @@ func (t *transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	if !ok {
 		ctx, info = connect.NewClientContext(ctx)
 	}
-	clientInfo := &ClientInfo{}
-	info.TransportInfo = clientInfo
 	state := t.clientStateForSpec(spec)
 	if state.err != nil {
+		info.TransportInfo = &ClientInfo{}
 		return nil, state.err // already converted by toRemoteError
 	}
-	opts, sendCodecName, protocolClient := state.opts, state.sendCodecName, state.client
-	conn := protocolClient.NewConn(ctx, spec, make(http.Header, 8))
+	opts, sendCodecName := state.opts, state.sendCodecName
+	stream := newClientStream(ctx, info, t.httpClient, state.client, state.url, spec)
+	info.TransportInfo = &stream.clientInfo
 	info.Spec = spec
 	info.PeerAddr = state.url.Host
 	info.Protocol = opts.protocol
 	info.Codec = sendCodecName
 	info.RequestEncoding = encodingOrIdentity(opts.sendCompressor)
-	conn.onRequestSend(func(request *http.Request) {
-		clientInfo.request.Store(request)
-	})
-	conn.onResponseReceive(func(response *http.Response) {
-		clientInfo.response.Store(response)
-	})
-	if spec.StreamType == connect.StreamTypeUnary {
-		return &connectUnaryClientStream{conn: conn, info: info, protoClient: protocolClient, streamType: spec.StreamType}, nil
-	}
-	return &connectStreamingClientStream{conn: conn, info: info, protoClient: protocolClient, streamType: spec.StreamType}, nil
+	return stream, nil
 }
 
 // clientStateForSpec returns the client state for spec. It resolves on first
@@ -420,11 +411,7 @@ func (t *transport) newClientState(spec connect.Spec) *clientState {
 	}
 	procedureURL := *t.baseURLPtr
 	procedureURL.Path = joinURLPath(t.baseURLPtr.Path, spec.Procedure)
-	client, err := t.newProtocolClient(opts, &procedureURL)
-	if err != nil {
-		return &clientState{err: err}
-	}
-	return &clientState{opts: opts, sendCodecName: sendCodecName, client: client, url: &procedureURL}
+	return &clientState{opts: opts, sendCodecName: sendCodecName, client: newProtocolClient(opts), url: &procedureURL}
 }
 
 // options holds the resolved options for a transport ([NewTransport]) or server

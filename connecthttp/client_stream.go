@@ -15,222 +15,514 @@
 package connecthttp
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io"
+	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 
 	"connectrpc.com/connect/v2"
 )
 
-// selectClientProtocol resolves a protocol name to the in-package protocol
-// implementation used to build a client.
-func selectClientProtocol(name string) (protocol, error) {
-	switch name {
-	case "", connect.ProtocolNameConnect:
-		return &protocolConnect{}, nil
-	case connect.ProtocolNameGRPC:
-		return &protocolGRPC{web: false}, nil
-	case connect.ProtocolNameGRPCWeb:
-		return &protocolGRPC{web: true}, nil
-	default:
-		return nil, connect.Errorf(connect.CodeInternal, "unknown protocol %q", name)
-	}
+type clientStream struct {
+	ctx            context.Context    //nolint:containedctx
+	cancel         context.CancelFunc // cancels the request, not ctx
+	httpClient     HTTPClient
+	protocolClient protocolClient
+	conn           clientConn
+	info           *connect.CallInfo
+	clientInfo     ClientInfo
+	streamType     connect.StreamType
+	url            url.URL
+	request        *http.Request
+
+	headerOnce     sync.Once
+	headerReceived bool
+	rxErr          error // returned by Receive once the stream has ended
+
+	requestSent   atomic.Bool
+	responseReady chan struct{} // closed once the response is ready or the request failed
+
+	response        *http.Response
+	responseErr     error
+	responseHeader  http.Header
+	responseTrailer http.Header
+
+	messageSent bool
+	sendClosed  bool
+	requestBody payloadCloser
+
+	requestBodyWriter *io.PipeWriter
 }
 
-// connectUnaryClientStream adapts a unary [streamingClientConn] to [connect.ClientStream].
-type connectUnaryClientStream struct {
-	conn        streamingClientConn
-	info        *connect.CallInfo
-	protoClient protocolClient
-	streamType  connect.StreamType
+var _ connect.ClientStream = (*clientStream)(nil)
 
-	headerFlushed bool
-	sentOnce      bool
-	sendClosed    bool
-	rxEnd         bool
-}
-
-// flushHeader merges request metadata, then writes protocol headers.
-func (s *connectUnaryClientStream) flushHeader() {
-	if s.headerFlushed {
-		return
-	}
-	s.headerFlushed = true
-	header := s.conn.RequestHeader()
-	if s.info != nil {
-		toHTTPHeader(header, s.info.RequestHeader())
-	}
-	s.protoClient.WriteRequestHeader(s.streamType, header)
-}
-
-func (s *connectUnaryClientStream) SendHeaders() error {
+func (s *clientStream) SendHeaders() error {
 	s.flushHeader()
+	if !s.isDuplex() {
+		return nil
+	}
+	s.startRequest()
+	return toRemoteError(s.ctx.Err())
+}
+
+func (s *clientStream) Send(msg any) error {
+	if !s.isDuplex() {
+		if s.sendClosed {
+			return io.EOF
+		}
+		if s.messageSent {
+			return toRemoteError(errors.New("connecthttp: unary stream sent more than once"))
+		}
+		s.messageSent = true
+	}
+	s.flushHeader()
+	if sendErr := s.conn.Send(msg); sendErr != nil {
+		err := toRemoteError(sendErr)
+		if !s.isDuplex() {
+			s.failSend(err)
+		}
+		return err
+	}
 	return nil
 }
 
-func (s *connectUnaryClientStream) Send(msg any) error {
-	if s.sendClosed {
-		return io.EOF
-	}
-	if s.sentOnce {
-		return toRemoteError(errors.New("connecthttp: unary stream sent more than once"))
-	}
-	s.sentOnce = true
+func (s *clientStream) CloseSend() error {
 	s.flushHeader()
-	return toRemoteError(s.conn.Send(msg))
-}
-
-func (s *connectUnaryClientStream) CloseSend() error {
+	if s.isDuplex() {
+		return toRemoteError(s.closeRequest())
+	}
 	s.sendClosed = true
-	s.flushHeader()
-	return toRemoteError(s.conn.CloseRequest())
-}
-
-func (s *connectUnaryClientStream) Receive(dst any) error {
-	if s.rxEnd {
-		return io.EOF
+	if s.requestSent.CompareAndSwap(false, true) {
+		s.roundTrip()
+		close(s.responseReady)
 	}
-	s.rxEnd = true
-	return receiveUnaryResponse(s.conn, dst, s.info)
+	return nil
 }
 
-// receiveUnaryResponse reads the single response message, mapping a cardinality
-// violation to CodeUnimplemented, then syncs trailers and closes the response.
-func receiveUnaryResponse(conn streamingClientConn, dst any, info *connect.CallInfo) error {
-	err := toRemoteError(conn.Receive(dst))
+func (s *clientStream) Receive(msg any) error {
+	if s.rxErr != nil {
+		return s.rxErr
+	}
+	if s.streamType&connect.StreamTypeServer != 0 {
+		if s.isDuplex() {
+			// The first Receive starts a bidi request if no Send has.
+			s.flushHeader()
+			s.startRequest()
+		}
+		err := toRemoteError(s.receive(msg))
+		if err != nil {
+			s.rxErr = err
+			s.endReceive()
+		}
+		return err
+	}
+	s.rxErr = io.EOF
+	err := s.receive(msg)
 	if err == nil {
-		if drainErr := toRemoteError(conn.Receive(dst)); drainErr == nil {
+		if drainErr := s.conn.Receive(msg); drainErr == nil {
 			err = connect.Errorf(connect.CodeUnimplemented, "unary stream has multiple messages")
 		} else if !errors.Is(drainErr, io.EOF) {
-			err = drainErr
+			err = wrapIfUncoded(drainErr)
 		}
 	} else if errors.Is(err, io.EOF) {
 		err = connect.Errorf(connect.CodeUnimplemented, "unary stream has zero messages")
 	}
-	if info != nil {
-		fromHTTPHeader(info.ResponseHeader(), conn.ResponseHeader())
-		fromHTTPHeader(info.ResponseTrailer(), conn.ResponseTrailer())
-	}
-	_ = conn.CloseResponse()
-	return toRemoteError(err)
-}
-
-func (s *connectUnaryClientStream) Close() error {
-	err := s.conn.CloseResponse()
-	_ = s.conn.CloseRequest()
-	return toRemoteError(err)
-}
-
-// connectStreamingClientStream adapts a streaming [streamingClientConn] to [connect.ClientStream].
-type connectStreamingClientStream struct {
-	conn        streamingClientConn
-	info        *connect.CallInfo
-	protoClient protocolClient
-	streamType  connect.StreamType
-
-	headerOnce     sync.Once
-	syncedHeader   bool
-	receiveStarted bool
-	rxErr          error // returned by Receive once the stream has ended
-}
-
-// flushHeader merges request metadata, then writes protocol headers.
-func (s *connectStreamingClientStream) flushHeader() {
-	s.headerOnce.Do(func() {
-		header := s.conn.RequestHeader()
-		if s.info != nil {
-			toHTTPHeader(header, s.info.RequestHeader())
-		}
-		s.protoClient.WriteRequestHeader(s.streamType, header)
-	})
-}
-
-// SendHeaders opens the stream without sending a message.
-func (s *connectStreamingClientStream) SendHeaders() error {
-	s.flushHeader()
-	if s.streamType&connect.StreamTypeClient == 0 {
-		return nil
-	}
-	return toRemoteError(s.conn.Send(nil))
-}
-
-func (s *connectStreamingClientStream) Send(msg any) error {
-	s.flushHeader()
-	return toRemoteError(s.conn.Send(msg))
-}
-
-func (s *connectStreamingClientStream) CloseSend() error {
-	s.flushHeader()
-	return toRemoteError(s.conn.CloseRequest())
-}
-
-func (s *connectStreamingClientStream) Receive(dst any) error {
-	if s.rxErr != nil {
-		return s.rxErr
-	}
-	if s.streamType == connect.StreamTypeClient {
-		s.rxErr = io.EOF
-		err := receiveUnaryResponse(s.conn, dst, s.info)
-		if err != nil {
-			s.rxErr = err
-		}
-		return err
-	}
-	err := s.startRequest()
-	if err == nil {
-		err = toRemoteError(s.conn.Receive(dst))
-	}
-	if !s.syncedHeader && s.info != nil {
-		fromHTTPHeader(s.info.ResponseHeader(), s.conn.ResponseHeader())
-		s.syncedHeader = true
-	}
+	err = toRemoteError(err)
 	if err != nil {
-		// Stream ended or failed: trailers are now available.
-		if s.info != nil {
-			fromHTTPHeader(s.info.ResponseTrailer(), s.conn.ResponseTrailer())
-		}
-		_ = s.conn.CloseResponse()
 		s.rxErr = err
 	}
+	s.endReceive()
 	return err
 }
 
-// startRequest starts the request on the first Receive if no Send has.
-func (s *connectStreamingClientStream) startRequest() error {
-	if s.receiveStarted {
-		return nil
-	}
-	s.receiveStarted = true
-	return s.SendHeaders()
-}
-
-func (s *connectStreamingClientStream) Close() error {
+func (s *clientStream) Close() error {
 	// Close the response first: it aborts the call, so closing the request
 	// after it doesn't send a request that was never started.
-	err := s.conn.CloseResponse()
-	_ = s.conn.CloseRequest()
+	err := s.closeResponse()
+	_ = s.closeRequest()
 	return toRemoteError(err)
 }
 
-func (t *transport) newProtocolClient(opts *options, procedureURL *url.URL) (protocolClient, error) {
-	proto, err := selectClientProtocol(opts.protocol)
-	if err != nil {
-		return nil, err
+func (s *clientStream) Read(data []byte) (int, error) {
+	// Before we read, check if the context has been canceled.
+	if err := s.ctx.Err(); err != nil {
+		return 0, wrapIfContextError(err)
 	}
+	bytesRead, err := s.response.Body.Read(data)
+	if err != nil && !errors.Is(err, io.EOF) {
+		err = wrapIfContextDone(s.ctx, err)
+		err = wrapIfRSTError(s.ctx, err)
+		err = wrapIfClientTransportError(err)
+	}
+	return bytesRead, err
+}
+
+// Write sends a marshaled message. Empty data sends only the request headers.
+func (s *clientStream) Write(data []byte) (int, error) {
+	if s.isDuplex() {
+		return s.sendDuplex(data)
+	}
+	return len(data), s.sendUnary(data)
+}
+
+func (s *clientStream) isDuplex() bool {
+	return s.streamType&connect.StreamTypeClient != 0
+}
+
+// flushHeader merges request metadata, then writes protocol headers.
+func (s *clientStream) flushHeader() {
+	s.headerOnce.Do(func() {
+		toHTTPHeader(s.request.Header, s.info.RequestHeader())
+		s.protocolClient.WriteRequestHeader(s.streamType, s.request.Header)
+	})
+}
+
+func (s *clientStream) receive(msg any) error {
+	response, err := s.awaitResponse() //nolint:bodyclose
+	if response != nil && !s.headerReceived {
+		s.headerReceived = true
+		fromHTTPHeader(s.info.ResponseHeader(), s.responseHeader)
+	}
+	if err != nil {
+		return err
+	}
+	return wrapIfUncoded(s.conn.Receive(msg))
+}
+
+func (s *clientStream) endReceive() {
+	if s.headerReceived {
+		fromHTTPHeader(s.info.ResponseTrailer(), s.responseTrailer)
+	}
+	_ = s.closeResponse()
+}
+
+func (s *clientStream) sendDuplex(data []byte) (int, error) {
+	s.startRequest()
+	if err := s.ctx.Err(); err != nil {
+		return 0, wrapIfContextError(err)
+	}
+	if len(data) == 0 {
+		// A nil Send is used to send request headers. Avoid writing a
+		// zero-length payload, which blocks on the pipe until it's read.
+		return 0, nil
+	}
+	// It's safe to write to this side of the pipe while net/http concurrently
+	// reads from the other side.
+	bytesWritten, err := s.requestBodyWriter.Write(data)
+	if err != nil && errors.Is(err, io.ErrClosedPipe) {
+		// Signal that the stream is closed with the more-typical io.EOF instead of
+		// io.ErrClosedPipe. This makes it easier for protocol-specific wrappers to
+		// match grpc-go's behavior.
+		err = io.EOF
+	}
+	return bytesWritten, err
+}
+
+func (s *clientStream) sendUnary(data []byte) error {
+	// Unary messages are sent as a single HTTP request. We don't need to use a
+	// pipe for the request body and we don't need to send headers separately.
+	if !s.requestSent.CompareAndSwap(false, true) {
+		return errors.New("request already sent")
+	}
+	if len(data) > 0 {
+		// Build the request body from the payload.
+		payloadBody := &s.requestBody
+		payloadBody.data = data
+		s.request.Body = payloadBody
+		s.request.ContentLength = int64(len(data))
+		s.request.GetBody = func() (io.ReadCloser, error) {
+			payloadBody.Rewind()
+			return payloadBody, nil
+		}
+		// Release the payload ensuring that after Send returns the
+		// payload is safe to be reused. See [http.RoundTripper] for
+		// more details.
+		defer payloadBody.Release()
+	}
+	s.roundTrip()
+	close(s.responseReady)
+	if s.responseErr != nil {
+		// Check on response errors for context errors. Other errors are
+		// handled on read.
+		if err := s.ctx.Err(); err != nil {
+			return wrapIfContextError(err)
+		}
+	}
+	return nil
+}
+
+func (s *clientStream) startRequest() {
+	if s.requestSent.CompareAndSwap(false, true) {
+		go s.makeRequest() // concurrent request
+	}
+}
+
+func (s *clientStream) failSend(err error) {
+	if s.requestSent.CompareAndSwap(false, true) {
+		s.responseErr = err
+		close(s.responseReady)
+	}
+}
+
+// awaitResponse blocks until the response is ready or the context is
+// cancelled. It returns a nil response when none was received,
+// either because the request failed or the context was cancelled before the
+// response arrived.
+//
+// The response and the error may both be non-nil. An error response (one with a
+// non-success status or that fails validation) still carries a body to close
+// and headers to forward, so it is returned alongside its error.
+func (s *clientStream) awaitResponse() (*http.Response, error) {
+	select {
+	case <-s.responseReady:
+		return s.response, s.responseErr
+	default:
+	}
+	select {
+	case <-s.responseReady:
+		return s.response, s.responseErr
+	case <-s.ctx.Done():
+		return nil, wrapIfContextError(s.ctx.Err())
+	}
+}
+
+// closeRequest closes the request body. Callers *must* call closeRequest
+// before Read when using HTTP/1.x.
+func (s *clientStream) closeRequest() error {
+	if !s.isDuplex() {
+		return nil
+	}
+	// Even if Send was never called, we need to make an HTTP request. This
+	// ensures that we've sent any headers to the server and that we have an HTTP
+	// response to read from.
+	s.startRequest()
+	// The user calls CloseSend to indicate that they're done sending data. It's
+	// safe to close the write side of the pipe while net/http is reading from
+	// it.
+	//
+	// Because connect also supports some RPC types over HTTP/1.1, we need to be
+	// careful how we expose this method to users. HTTP/1.1 doesn't support
+	// bidirectional streaming - the write side of the stream (aka request body)
+	// must be closed before we start reading the response or we'll just block
+	// forever. To make sure users don't have to worry about this, the generated
+	// code for unary, client streaming, and server streaming RPCs must call
+	// CloseSend automatically rather than requiring the user to do it.
+	return s.requestBodyWriter.Close()
+}
+
+// closeResponse closes the response body. It cancels the request first, so it
+// doesn't wait for response headers the server hasn't sent, and a pending
+// Receive returns. A request that hasn't been sent is never sent.
+func (s *clientStream) closeResponse() error {
+	s.cancel()
+	if s.requestSent.CompareAndSwap(false, true) {
+		s.responseErr = wrapIfContextError(context.Canceled)
+		close(s.responseReady)
+		return nil
+	}
+	// Ignore the error: an error response still has a body that must be closed.
+	response, _ := s.awaitResponse()
+	if response == nil {
+		return nil // No response, so nothing to close.
+	}
+	err := response.Body.Close()
+	err = wrapIfContextDone(s.ctx, err)
+	err = wrapIfRSTError(s.ctx, err)
+	return wrapIfClientTransportError(err)
+}
+
+func (s *clientStream) makeRequest() {
+	// This runs concurrently with Send and CloseSend. Receive and Close wait
+	// on responseReady, so we can't race with them.
+	s.roundTrip()
+	if s.responseErr != nil {
+		// On error, we close the request body using the Write side of the pipe.
+		// This ensures HTTP2 streams receive an io.EOF from the Read side of the
+		// pipe. Write's check for io.ErrClosedPipe and will convert this to io.EOF.
+		_ = s.requestBodyWriter.Close()
+	}
+	close(s.responseReady)
+}
+
+func (s *clientStream) roundTrip() {
+	// Promote the header Host to the request object.
+	if host := getHeaderCanonical(s.request.Header, headerHost); len(host) > 0 {
+		s.request.Host = host
+	}
+	s.clientInfo.request.Store(s.request)
+	// Once we send a message to the server, they send a message back and
+	// establish the receive side of the stream.
+	response, err := s.httpClient.Do(s.request) //nolint:bodyclose
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			// We use io.EOF as a sentinel in many places and don't want this
+			// transport error to be confused for those other situations.
+			err = io.ErrUnexpectedEOF
+		}
+		err = wrapIfContextError(err)
+		err = wrapIfLikelyH2CNotConfiguredError(s.request, err)
+		err = wrapIfLikelyWithGRPCNotUsedError(err)
+		err = wrapIfRSTError(s.ctx, err)
+		if _, ok := asError(err); !ok {
+			err = connect.Errorf(connect.CodeUnavailable, "%s", err).WithCause(err)
+		}
+		s.responseErr = err
+		return
+	}
+	// We've got a response. We can now read from the response body.
+	// Closing the response body is delegated to closeResponse even on error.
+	s.response = response
+	s.clientInfo.response.Store(response)
+	if err := s.conn.validateResponse(response); err != nil {
+		s.responseErr = err
+		return
+	}
+	if s.streamType == connect.StreamTypeBidi && response.ProtoMajor < 2 {
+		// If we somehow dialed an HTTP/1.x server, fail with an explicit message
+		// rather than returning a more cryptic error later on.
+		s.responseErr = connect.Errorf(
+			connect.CodeUnimplemented,
+			"response from %v is HTTP/%d.%d: bidi streams require at least HTTP/2",
+			s.request.URL,
+			response.ProtoMajor,
+			response.ProtoMinor,
+		)
+	}
+}
+
+// payloadCloser is an [io.ReadCloser] over a message. It's used to implement
+// the request body for unary calls. To safely reuse the message's buffer, call
+// Release once the response is received.
+type payloadCloser struct {
+	mu     sync.Mutex
+	data   []byte
+	offset int
+}
+
+// Read implements [io.Reader].
+func (p *payloadCloser) Read(dst []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.offset >= len(p.data) {
+		return 0, io.EOF
+	}
+	n := copy(dst, p.data[p.offset:])
+	p.offset += n
+	return n, nil
+}
+
+// WriteTo implements [io.WriterTo].
+func (p *payloadCloser) WriteTo(dst io.Writer) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n, err := dst.Write(p.data[p.offset:])
+	p.offset += n
+	return int64(n), err
+}
+
+// Close implements [io.Closer].
+func (p *payloadCloser) Close() error {
+	return nil
+}
+
+// Rewind rewinds the payload to the beginning. It must not be called after
+// Release, which is only called once the request is no longer retried.
+func (p *payloadCloser) Rewind() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.offset = 0
+}
+
+// Release detaches the payload so the caller's buffer is safe to reuse. The
+// transport may still be sending it if the server responded early, so unread
+// bytes are copied rather than dropped.
+func (p *payloadCloser) Release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.offset < len(p.data) {
+		p.data = bytes.Clone(p.data[p.offset:])
+	} else {
+		p.data = nil
+	}
+	p.offset = 0
+}
+
+func newClientStream(
+	ctx context.Context,
+	info *connect.CallInfo,
+	httpClient HTTPClient,
+	protocolClient protocolClient,
+	targetURL *url.URL,
+	spec connect.Spec,
+) *clientStream {
+	stream := &clientStream{
+		ctx:            ctx,
+		info:           info,
+		httpClient:     httpClient,
+		protocolClient: protocolClient,
+		streamType:     spec.StreamType,
+	}
+	// ensure we make a copy of the url before we pass along to the
+	// Request. This ensures if a transport out of our control wants
+	// to mutate the req.URL, we don't feel the effects of it.
+	stream.url = *targetURL
+	// The request gets its own ctx so Close can abort it without
+	// canceling the caller's ctx, which is still used to classify errors.
+	requestCtx, cancel := context.WithCancel(ctx)
+	stream.cancel = cancel
+	stream.responseReady = make(chan struct{})
+	// This is mirroring what http.NewRequestContext did, but
+	// using an already parsed url.URL object, rather than a string
+	// and parsing it again. This is a bit funny with HTTP/1.1
+	// explicitly, but this is logic copied over from
+	// NewRequestContext and doesn't effect the actual version
+	// being transmitted.
+	stream.request = (&http.Request{
+		Method:     http.MethodPost,
+		URL:        &stream.url,
+		Header:     make(http.Header, 8),
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Body:       http.NoBody,
+		GetBody:    func() (io.ReadCloser, error) { return http.NoBody, nil },
+		Host:       stream.url.Host,
+	}).WithContext(requestCtx)
+	// Client-streaming and bidi RPCs stream the request body through an
+	// io.Pipe. Set it up here so requestBodyWriter is assigned once at
+	// construction and safe to read concurrently from Send and CloseSend.
+	if stream.isDuplex() {
+		pipeReader, pipeWriter := io.Pipe()
+		stream.requestBodyWriter = pipeWriter
+		stream.request.Body = pipeReader
+		stream.request.GetBody = nil // GetBody is not supported for client streaming.
+		stream.request.ContentLength = -1
+	}
+	stream.conn = protocolClient.NewConn(stream, spec)
+	return stream
+}
+
+func newProtocolClient(opts *options) protocolClient {
 	codecs := newReadOnlyCodecs(opts.codecs)
-	return proto.NewClient(&protocolClientParams{
+	params := protocolClientParams{
 		CompressionName:  opts.sendCompressor,
 		CompressionPools: newReadOnlyCompressionPools(opts.compressors),
 		Codec:            codecs.Get(opts.getSendCodecName()),
 		Protobuf:         codecs.Protobuf(),
 		CompressMinBytes: opts.compressMinBytes,
-		HTTPClient:       t.httpClient,
-		URL:              procedureURL,
 		ReadMaxBytes:     opts.readMaxBytes,
 		SendMaxBytes:     opts.sendMaxBytes,
 		EnableGet:        opts.getEnabled,
 		GetURLMaxBytes:   opts.getMaxURLBytes,
 		GetUseFallback:   opts.getUseFallback,
-	})
+	}
+	switch opts.protocol {
+	case connect.ProtocolNameGRPC, connect.ProtocolNameGRPCWeb:
+		return &grpcClient{protocolClientParams: params, web: opts.protocol == connect.ProtocolNameGRPCWeb}
+	}
+	return &connectClient{protocolClientParams: params}
 }

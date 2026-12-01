@@ -49,9 +49,29 @@ var errSpecialEnvelope = connect.Errorf(
 	io.EOF,
 ).WithCause(io.EOF)
 
+// writeSender is an [io.Writer] that turns client disconnects into
+// CodeCanceled errors. Empty writes are a no-op. Useful for wrapping
+// [http.ResponseWriter].
+type writeSender struct {
+	writer io.Writer
+}
+
+func (w writeSender) Write(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	bytesWritten, err := w.writer.Write(data)
+	// The request context is cancelled from a different goroutine than the one
+	// failing the write, so a write can fail while ctx.Err() is still nil.
+	if err != nil && isClientDisconnected(err) {
+		err = connect.NewError(connect.CodeCanceled, err.Error()).WithCause(err)
+	}
+	return bytesWritten, err
+}
+
 type envelopeWriter struct {
 	ctx              context.Context //nolint:containedctx
-	sender           messageSender
+	sender           io.Writer
 	codec            connect.Codec
 	compressMinBytes int
 	compressionPool  *compressionPool
@@ -62,7 +82,7 @@ type envelopeWriter struct {
 func (w *envelopeWriter) Marshal(message any) *connect.Error {
 	if message == nil {
 		// Send no data to create the request and send headers.
-		if err := w.sender.Send(nil); err != nil {
+		if _, err := w.sender.Write(nil); err != nil {
 			if connectErr, ok := asError(err); ok {
 				return connectErr
 			}
@@ -123,7 +143,7 @@ func (w *envelopeWriter) write(flags uint8, buffer *bytes.Buffer) *connect.Error
 	}
 	data[0] = flags
 	binary.BigEndian.PutUint32(data[1:envelopePrefixSize], uint32(size))
-	if err := w.sender.Send(data); err != nil {
+	if _, err := w.sender.Write(data); err != nil {
 		err = wrapIfContextDone(w.ctx, err)
 		if connectErr, ok := asError(err); ok {
 			return connectErr
