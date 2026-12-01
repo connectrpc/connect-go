@@ -32,12 +32,18 @@ import (
 )
 
 type websocketClientConfig struct {
-	httpClient   *http.Client
-	url          url.URL
-	codec        connect.Codec
-	readLimit    int64
-	sendMaxBytes int
+	httpClient      *http.Client
+	url             url.URL
+	codec           connect.Codec
+	readLimit       int64
+	sendMaxBytes    int
+	compression     websocket.CompressionMode
+	compressMinSize int
 }
+
+// websocketCounterKey carries a dial's byte counter to
+// websocketRecordingTransport, which sees the 101 response body.
+type websocketCounterKey struct{}
 
 func newWebSocketClientConfig(
 	httpClient HTTPClient,
@@ -67,11 +73,13 @@ func newWebSocketClientConfig(
 	}
 	client.Transport = &websocketRecordingTransport{next: next}
 	return &websocketClientConfig{
-		httpClient:   &client,
-		url:          procedureURL,
-		codec:        codec,
-		readLimit:    websocketReadLimit(opts.readMaxBytes),
-		sendMaxBytes: opts.sendMaxBytes,
+		httpClient:      &client,
+		url:             procedureURL,
+		codec:           codec,
+		readLimit:       websocketReadLimit(opts.readMaxBytes),
+		sendMaxBytes:    opts.sendMaxBytes,
+		compression:     websocketCompressionMode(opts),
+		compressMinSize: opts.compressMinBytes,
 	}
 }
 
@@ -87,6 +95,7 @@ type websocketClientStream struct {
 
 	dialOnce     sync.Once
 	conn         *websocket.Conn
+	counter      *websocketByteCounter
 	dialErr      error
 	stopWatching func() bool
 
@@ -187,11 +196,12 @@ func (s *websocketClientStream) Receive(msg any) error {
 		s.receiveErr = err
 		closeCode := websocketStatusClientError
 		switch {
-		case errors.Is(err, websocket.ErrMessageTooBig):
+		case errors.Is(err, websocket.ErrMessageTooBig), errors.Is(err, errWebSocketCompressedTooBig):
 			closeCode = websocket.StatusMessageTooBig
 		case errors.Is(err, errWebSocketInvalidUTF8):
 			closeCode = websocket.StatusInvalidFramePayloadData
 		}
+		// coder already sent 1009 for its own read limit.
 		s.release(closeCode, websocketCloseReason(err.Error()))
 	}
 	return err
@@ -228,10 +238,20 @@ func (s *websocketClientStream) handshake() (*websocket.Conn, error) {
 		}
 	}
 	subprotocol := websocketSubprotocolPrefix + s.config.codec.Name()
-	conn, response, err := websocket.Dial(s.ctx, requestURL.String(), &websocket.DialOptions{
-		HTTPClient:   s.config.httpClient,
-		HTTPHeader:   handshakeHeader,
-		Subprotocols: []string{subprotocol},
+	counter := newWebSocketByteCounter()
+	conn, response, err := websocket.Dial(context.WithValue(s.ctx, websocketCounterKey{}, counter), requestURL.String(), &websocket.DialOptions{
+		HTTPClient:           s.config.httpClient,
+		HTTPHeader:           handshakeHeader,
+		Subprotocols:         []string{subprotocol},
+		CompressionMode:      s.config.compression,
+		CompressionThreshold: s.config.compressMinSize,
+		OnPingReceived: func(_ context.Context, payload []byte) bool {
+			counter.uncount(len(payload), false)
+			return true
+		},
+		OnPongReceived: func(_ context.Context, payload []byte) {
+			counter.uncount(len(payload), false)
+		},
 	})
 	if response != nil && response.Body != nil {
 		defer response.Body.Close()
@@ -246,7 +266,16 @@ func (s *websocketClientStream) handshake() (*websocket.Conn, error) {
 		_ = conn.CloseNow()
 		return nil, connect.Errorf(connect.CodeInternal, "server echoed subprotocol %q, expected %q", echoed, subprotocol)
 	}
+	if negotiated, noContextTakeover := websocketNegotiatedDeflate(response.Header); negotiated {
+		if !noContextTakeover {
+			// RFC 008 Section 10: a shared context leaks data across messages.
+			go func() { _ = conn.Close(websocketStatusClientError, "permessage-deflate requires no_context_takeover") }()
+			return nil, connect.NewError(connect.CodeInternal, "server negotiated permessage-deflate without no_context_takeover in both directions")
+		}
+		s.counter = counter
+	}
 	conn.SetReadLimit(s.config.readLimit)
+	s.counter.setReadLimit(s.config.readLimit)
 	// Close may block on a stalled server, so it runs off the caller's path.
 	s.stopWatching = context.AfterFunc(s.ctx, func() {
 		_ = conn.Close(websocket.StatusNormalClosure, "")
@@ -301,7 +330,7 @@ func (s *websocketClientStream) receive(msg any) error {
 	defer bufferpool.Put(buffer)
 	for {
 		buffer.Reset()
-		messageType, err := websocketReadMessage(s.ioCtx, conn, buffer)
+		messageType, err := websocketReadMessage(s.ioCtx, conn, s.counter, buffer)
 		if err != nil {
 			return s.readError(err)
 		}
@@ -368,9 +397,9 @@ func (s *websocketClientStream) receiveEnd(payload []byte) error {
 func (s *websocketClientStream) release(closeCode websocket.StatusCode, reason string) {
 	if s.stopWatching() {
 		conn, _ := s.dial()
-		if closeCode == websocket.StatusMessageTooBig {
-			// coder already sent 1009. Close would drain the rest of the
-			// message with no deadline and hang on a server that stalls.
+		if errors.Is(s.receiveErr, websocket.ErrMessageTooBig) {
+			// Close would drain the rest of the message with no deadline and
+			// hang on a server that stalls.
 			_ = conn.CloseNow()
 		} else {
 			go func() { _ = conn.Close(closeCode, reason) }()
@@ -385,7 +414,8 @@ func (s *websocketClientStream) readError(err error) error {
 	}
 	err = websocketCause(err)
 	switch {
-	case errors.Is(err, websocket.ErrMessageTooBig), websocket.CloseStatus(err) == websocket.StatusMessageTooBig:
+	case errors.Is(err, websocket.ErrMessageTooBig), errors.Is(err, errWebSocketCompressedTooBig),
+		websocket.CloseStatus(err) == websocket.StatusMessageTooBig:
 		return connect.Errorf(connect.CodeResourceExhausted, "message too big: %s", err).WithCause(err)
 	case websocket.CloseStatus(err) == websocket.StatusInvalidFramePayloadData:
 		return connect.Errorf(connect.CodeInternal, "server rejected a message: %s", err).WithCause(err)
@@ -409,7 +439,19 @@ func (t *websocketRecordingTransport) RoundTrip(request *http.Request) (*http.Re
 	if info != nil && response != nil {
 		info.response.Store(response)
 	}
+	counter, _ := request.Context().Value(websocketCounterKey{}).(*websocketByteCounter)
+	if body, ok := websocketBody(response); ok && counter != nil {
+		response.Body = &websocketCountingBody{ReadWriteCloser: body, counter: counter}
+	}
 	return response, err
+}
+
+func websocketBody(response *http.Response) (io.ReadWriteCloser, bool) {
+	if response == nil || response.StatusCode != http.StatusSwitchingProtocols {
+		return nil, false
+	}
+	body, ok := response.Body.(io.ReadWriteCloser)
+	return body, ok
 }
 
 // websocketDoTransport adapts an [HTTPClient] that isn't an [*http.Client].

@@ -21,9 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -55,6 +58,8 @@ var (
 	errWebSocketInvalidUTF8 = connect.NewError(connect.CodeInternal, "invalid UTF-8 in text message")
 	errWebSocketHTTPClient  = errors.New("HTTP client can't carry a WebSocket")
 	errWebSocketFinished    = connect.NewError(connect.CodeCanceled, "stream finished")
+	// Unlike coder's read limit, coder sends no Close frame for this error.
+	errWebSocketCompressedTooBig = errors.New("compressed message exceeds the read limit")
 
 	// httpTokenBytes follows RFC 9110 Section 5.6.2.
 	//
@@ -210,7 +215,8 @@ func (o websocketAllowedOriginsOption) apply(opts *options) {
 
 // websocketReadMessage reads a whole message into dst. It reuses dst where
 // conn.Read allocates a new slice per message.
-func websocketReadMessage(ctx context.Context, conn *websocket.Conn, dst *bytes.Buffer) (websocket.MessageType, error) {
+func websocketReadMessage(ctx context.Context, conn *websocket.Conn, counter *websocketByteCounter, dst *bytes.Buffer) (websocket.MessageType, error) {
+	counter.reset()
 	messageType, reader, err := conn.Reader(ctx)
 	if err != nil {
 		return 0, err
@@ -449,4 +455,124 @@ func websocketFrameName(messageType websocket.MessageType) string {
 		return "text"
 	}
 	return "binary"
+}
+
+// coder's no-context-takeover mode satisfies RFC 008 Section 10.
+func websocketCompressionMode(opts *options) websocket.CompressionMode {
+	if len(opts.compressors) == 0 {
+		return websocket.CompressionDisabled
+	}
+	return websocket.CompressionNoContextTakeover
+}
+
+func websocketNegotiatedDeflate(header http.Header) (negotiated, noContextTakeover bool) {
+	for _, value := range header.Values("Sec-WebSocket-Extensions") {
+		for extension := range strings.SplitSeq(value, ",") {
+			params := strings.Split(extension, ";")
+			if strings.TrimSpace(params[0]) != "permessage-deflate" {
+				continue
+			}
+			var client, server bool
+			for _, param := range params[1:] {
+				switch strings.TrimSpace(param) {
+				case "client_no_context_takeover":
+					client = true
+				case "server_no_context_takeover":
+					server = true
+				}
+			}
+			return true, client && server
+		}
+	}
+	return false, false
+}
+
+// coder's read limit bounds only the decompressed size, and RFC 008 Section 12
+// requires a bound on the compressed bytes too. The margin covers frame
+// headers, deflate overhead and bytes buffered ahead of the message.
+type websocketByteCounter struct {
+	read  atomic.Int64
+	limit atomic.Int64
+}
+
+func newWebSocketByteCounter() *websocketByteCounter {
+	counter := &websocketByteCounter{}
+	counter.limit.Store(math.MaxInt64)
+	return counter
+}
+
+func (c *websocketByteCounter) reset() {
+	if c != nil {
+		c.read.Store(0)
+	}
+}
+
+// setReadLimit follows a coder read limit, where -1 means no limit.
+func (c *websocketByteCounter) setReadLimit(readLimit int64) {
+	if c == nil {
+		return
+	}
+	if readLimit < 0 {
+		c.limit.Store(math.MaxInt64)
+		return
+	}
+	c.limit.Store(2*readLimit + 4096)
+}
+
+func (c *websocketByteCounter) count(n int) error {
+	if c == nil {
+		return nil
+	}
+	read := c.read.Add(int64(n))
+	if limit := c.limit.Load(); read > limit {
+		return fmt.Errorf("%w of %d bytes", errWebSocketCompressedTooBig, limit)
+	}
+	return nil
+}
+
+// Control frames are at most 125 bytes, so the header is 2 bytes, plus a 4
+// byte mask key from a client.
+func (c *websocketByteCounter) uncount(payloadSize int, masked bool) {
+	if c == nil {
+		return
+	}
+	size := 2 + payloadSize
+	if masked {
+		size += 4
+	}
+	c.read.Add(-int64(size))
+}
+
+type websocketCountingConn struct {
+	net.Conn
+
+	counter *websocketByteCounter
+}
+
+func (c *websocketCountingConn) Read(p []byte) (int, error) {
+	if err := c.counter.count(0); err != nil {
+		return 0, err
+	}
+	n, err := c.Conn.Read(p)
+	if countErr := c.counter.count(n); countErr != nil {
+		return n, countErr
+	}
+	return n, err
+}
+
+type websocketCountingBody struct {
+	io.ReadWriteCloser
+
+	counter *websocketByteCounter
+}
+
+func (b *websocketCountingBody) Read(p []byte) (int, error) {
+	if err := b.counter.count(0); err != nil {
+		return 0, err
+	}
+	n, err := b.ReadWriteCloser.Read(p)
+	if countErr := b.counter.count(n); countErr != nil {
+		return n, countErr
+	}
+	return n, err
 }

@@ -16,6 +16,7 @@ package connecthttp_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -1571,7 +1572,7 @@ func TestWebSocketServerStalls(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			conn, reader := dialWebSocketRaw(t, server, pingv1connect.PingServiceCumSumProcedure+test.query)
+			conn, reader := dialWebSocketRaw(t, server, pingv1connect.PingServiceCumSumProcedure+test.query, "")
 			// Read first, or the server's writes block on the in-memory connection.
 			closed := make(chan error, 1)
 			go func() {
@@ -1608,7 +1609,7 @@ func TestWebSocketClientStalls(t *testing.T) {
 			t.Parallel()
 			closed := make(chan error, 1)
 			sent := make(chan struct{})
-			server := rawWebSocketServer(t, func(conn net.Conn, reader *bufio.Reader) {
+			server := rawWebSocketServer(t, "", func(conn net.Conn, reader *bufio.Reader) {
 				go func() {
 					_, _ = conn.Write(append(rawServerFrame(0x1, 3), "M[]"...))
 					_, _ = conn.Write(append(rawServerFrame(0x2, 1<<20), make([]byte, 512)...))
@@ -1749,6 +1750,136 @@ func TestWebSocketServerHTTPTimeouts(t *testing.T) {
 	t.Run("write_timeout", func(t *testing.T) {
 		t.Parallel()
 		streamOutlives(t, memhttp.WithWriteTimeout(time.Second))
+	})
+}
+
+func TestWebSocketCompression(t *testing.T) {
+	t.Parallel()
+	const noContextTakeover = "permessage-deflate; client_no_context_takeover; server_no_context_takeover"
+	// A deflate stream of empty stored blocks decompresses to nothing.
+	emptyBlocks := bytes.Repeat([]byte{0x00, 0x00, 0x00, 0xff, 0xff}, 5000)
+	negotiate := func(t *testing.T, options ...connecthttp.Option) string {
+		t.Helper()
+		server := newWebSocketServer(t, &websocketPingServer{}, options...)
+		// coder offers permessage-deflate without parameters in this mode.
+		conn, response, err := websocket.Dial(t.Context(), server.URL()+pingv1connect.PingServicePingProcedure, &websocket.DialOptions{
+			HTTPClient:      &http.Client{Transport: server.TransportHTTP1()},
+			Subprotocols:    []string{"connectrpc.1+json"},
+			CompressionMode: websocket.CompressionContextTakeover,
+		})
+		assert.Nil(t, err)
+		if response.Body != nil {
+			_ = response.Body.Close()
+		}
+		_ = conn.CloseNow()
+		return response.Header.Get("Sec-WebSocket-Extensions")
+	}
+	t.Run("server_imposes_no_context_takeover", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, negotiate(t), noContextTakeover)
+	})
+	t.Run("disabled", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, negotiate(t, connecthttp.WithCompressors()), "")
+	})
+	t.Run("round_trip", func(t *testing.T) {
+		t.Parallel()
+		server := newWebSocketServer(t, &websocketPingServer{})
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+			&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
+		)))
+		text := strings.Repeat("compressible ", 1024)
+		response, err := client.Ping(t.Context(), &pingv1.PingRequest{Text: text})
+		assert.Nil(t, err)
+		assert.Equal(t, response.GetText(), text)
+	})
+	t.Run("client_rejects_context_takeover", func(t *testing.T) {
+		t.Parallel()
+		server := rawWebSocketServer(t, "permessage-deflate", func(conn net.Conn, reader *bufio.Reader) {
+			go func() {
+				_, _ = conn.Write(slices.Concat(rawServerFrame(0x1, 3), []byte("M[]"), rawServerFrame(0x2, 1), []byte("B"),
+					rawServerFrame(0x1, 3), []byte("S{}")))
+			}()
+			_, _ = io.Copy(io.Discard, reader)
+		})
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+			&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
+		)))
+		_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+		assert.Equal(t, connect.CodeOf(err), connect.CodeInternal)
+		assert.True(t, strings.Contains(err.Error(), "no_context_takeover"), assert.Sprintf("error %q", err))
+	})
+	t.Run("server_ignores_pings", func(t *testing.T) {
+		t.Parallel()
+		server := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithReadMaxBytes(64))
+		conn, reader := dialWebSocketRaw(t, server, pingv1connect.PingServiceSumProcedure,
+			noContextTakeover)
+		// 2000 masked pings are 14000 bytes, past the 4226 byte budget.
+		ping := []byte{0x89, 0x80 | 1, 0, 0, 0, 0, 'x'}
+		go func() {
+			_, _ = conn.Write(slices.Concat(rawFrame(0x1, 3), []byte("M[]"), bytes.Repeat(ping, 2000), rawFrame(0x1, 1), []byte("C")))
+		}()
+		for {
+			var header [2]byte
+			_, err := io.ReadFull(reader, header[:])
+			assert.Nil(t, err)
+			payload := make([]byte, header[1]&0x7f)
+			_, err = io.ReadFull(reader, payload)
+			assert.Nil(t, err)
+			if header[0]&0x0f == 0x8 {
+				assert.Equal(t, websocket.StatusCode(binary.BigEndian.Uint16(payload)), websocket.StatusNormalClosure)
+				return
+			}
+		}
+	})
+	t.Run("client_ignores_pings", func(t *testing.T) {
+		t.Parallel()
+		server := rawWebSocketServer(t, noContextTakeover, func(conn net.Conn, reader *bufio.Reader) {
+			// 8000 pings are 24000 bytes, past the 4226 byte budget.
+			ping := []byte{0x89, 1, 'x'}
+			go func() {
+				_, _ = conn.Write(slices.Concat(rawServerFrame(0x1, 3), []byte("M[]"), bytes.Repeat(ping, 8000),
+					rawServerFrame(0x2, 1), []byte("B"), rawServerFrame(0x1, 3), []byte("S{}")))
+			}()
+			_, _ = io.Copy(io.Discard, reader)
+		})
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+			&http.Client{Transport: server.TransportHTTP1()}, server.URL(),
+			connecthttp.WithWebSocket(), connecthttp.WithReadMaxBytes(64),
+		)))
+		_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+		assert.Nil(t, err)
+	})
+	t.Run("server_bounds_compressed_bytes", func(t *testing.T) {
+		t.Parallel()
+		server := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithReadMaxBytes(64))
+		conn, reader := dialWebSocketRaw(t, server, pingv1connect.PingServicePingProcedure,
+			noContextTakeover)
+		compressed := rawFrame(0x2, uint64(len(emptyBlocks)))
+		compressed[0] |= 0x40 // RSV1 marks a compressed message
+		go func() { _, _ = conn.Write(slices.Concat(rawFrame(0x1, 3), []byte("M[]"), compressed, emptyBlocks)) }()
+		var header [4]byte
+		_, err := io.ReadFull(reader, header[:])
+		assert.Nil(t, err)
+		assert.Equal(t, header[0], byte(0x88)) // a final Close frame
+		assert.Equal(t, websocket.StatusCode(binary.BigEndian.Uint16(header[2:])), websocket.StatusMessageTooBig)
+	})
+	t.Run("client_bounds_compressed_bytes", func(t *testing.T) {
+		t.Parallel()
+		server := rawWebSocketServer(t, noContextTakeover, func(conn net.Conn, reader *bufio.Reader) {
+			compressed := rawServerFrame(0x2, uint64(len(emptyBlocks)))
+			compressed[0] |= 0x40
+			go func() {
+				_, _ = conn.Write(slices.Concat(rawServerFrame(0x1, 3), []byte("M[]"), compressed, emptyBlocks))
+			}()
+			_, _ = io.Copy(io.Discard, reader)
+		})
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+			&http.Client{Transport: server.TransportHTTP1()}, server.URL(),
+			connecthttp.WithWebSocket(), connecthttp.WithReadMaxBytes(64),
+		)))
+		_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+		assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
 	})
 }
 
@@ -2051,14 +2182,14 @@ func dialWebSocket(t *testing.T, server *memhttp.Server, path, subprotocol strin
 	return conn
 }
 
-func dialWebSocketRaw(t *testing.T, server *memhttp.Server, procedure string) (net.Conn, *bufio.Reader) {
+func dialWebSocketRaw(t *testing.T, server *memhttp.Server, procedure, extensions string) (net.Conn, *bufio.Reader) {
 	t.Helper()
 	conn, err := server.TransportHTTP1().DialContext(t.Context(), "tcp", "example.com:80")
 	assert.Nil(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	_, err = io.WriteString(conn, "GET "+procedure+" HTTP/1.1\r\nHost: example.com\r\n"+
 		"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"+
-		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: connectrpc.1+proto\r\n\r\n")
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: connectrpc.1+proto\r\n"+rawExtensionsHeader(extensions)+"\r\n")
 	assert.Nil(t, err)
 	reader := bufio.NewReader(conn)
 	response, err := http.ReadResponse(reader, nil)
@@ -2068,7 +2199,7 @@ func dialWebSocketRaw(t *testing.T, server *memhttp.Server, procedure string) (n
 	return conn, reader
 }
 
-func rawWebSocketServer(t *testing.T, serve func(net.Conn, *bufio.Reader)) *memhttp.Server {
+func rawWebSocketServer(t *testing.T, extensions string, serve func(net.Conn, *bufio.Reader)) *memhttp.Server {
 	t.Helper()
 	return memhttptest.NewServer(t, http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		conn, readWriter, err := http.NewResponseController(response).Hijack()
@@ -2078,12 +2209,19 @@ func rawWebSocketServer(t *testing.T, serve func(net.Conn, *bufio.Reader)) *memh
 		defer conn.Close()
 		sum := sha1.Sum([]byte(request.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 		_, err = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
-			"Sec-WebSocket-Accept: "+base64.StdEncoding.EncodeToString(sum[:])+"\r\nSec-WebSocket-Protocol: connectrpc.1+proto\r\n\r\n")
+			"Sec-WebSocket-Accept: "+base64.StdEncoding.EncodeToString(sum[:])+"\r\nSec-WebSocket-Protocol: connectrpc.1+proto\r\n"+rawExtensionsHeader(extensions)+"\r\n")
 		if err != nil {
 			return
 		}
 		serve(conn, readWriter.Reader)
 	}))
+}
+
+func rawExtensionsHeader(extensions string) string {
+	if extensions == "" {
+		return ""
+	}
+	return "Sec-WebSocket-Extensions: " + extensions + "\r\n"
 }
 
 func rawServerFrame(opcode byte, length uint64) []byte {

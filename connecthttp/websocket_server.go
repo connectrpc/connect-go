@@ -56,6 +56,7 @@ type websocketServerStream struct {
 	sendMaxBytes  int
 	conn          *websocket.Conn
 	netConn       net.Conn
+	counter       *websocketByteCounter
 	codec         connect.Codec
 	info          *connect.CallInfo
 	singleRequest bool
@@ -188,6 +189,9 @@ func (s *websocketServerStream) finish(ctx context.Context, err error) {
 		// with no deadline and hang on a client that stalls.
 		_ = s.conn.CloseNow()
 		return
+	case errors.Is(cause, errWebSocketCompressedTooBig):
+		s.close(websocket.StatusMessageTooBig)
+		return
 	case errors.Is(cause, errWebSocketInvalidUTF8):
 		s.close(websocket.StatusInvalidFramePayloadData)
 		return
@@ -237,6 +241,11 @@ func (s *websocketServerStream) close(code websocket.StatusCode) {
 	_ = s.conn.Close(code, "")
 }
 
+func (s *websocketServerStream) setReadLimit(readLimit int64) {
+	s.conn.SetReadLimit(readLimit)
+	s.counter.setReadLimit(readLimit)
+}
+
 // encodeEndStream writes S into buffer. Over sendMaxBytes it falls back to
 // only the error code and message, as on Connect.
 func (s *websocketServerStream) encodeEndStream(buffer *bytes.Buffer, trailer http.Header, rpcErr error) error {
@@ -278,7 +287,7 @@ func (s *websocketServerStream) read(readMaxBytes int) {
 			return
 		}
 		if marker == websocketMarkerLeadingMetadata {
-			s.conn.SetReadLimit(websocketReadLimit(readMaxBytes))
+			s.setReadLimit(websocketReadLimit(readMaxBytes))
 		}
 		if marker == websocketMarkerClientEndStream {
 			bufferpool.Put(buffer)
@@ -296,7 +305,7 @@ func (s *websocketServerStream) read(readMaxBytes int) {
 }
 
 func (s *websocketServerStream) readMessage(buffer *bytes.Buffer) (byte, error) {
-	messageType, err := websocketReadMessage(context.WithoutCancel(s.ctx), s.conn, buffer)
+	messageType, err := websocketReadMessage(context.WithoutCancel(s.ctx), s.conn, s.counter, buffer)
 	if err != nil {
 		return 0, s.connectionEnded(err)
 	}
@@ -311,7 +320,7 @@ func (s *websocketServerStream) readMessage(buffer *bytes.Buffer) (byte, error) 
 // 1009 for a message over the read limit. It returns the RPC's first cause.
 func (s *websocketServerStream) connectionEnded(err error) error {
 	err = websocketCause(err)
-	if errors.Is(err, websocket.ErrMessageTooBig) {
+	if errors.Is(err, websocket.ErrMessageTooBig) || errors.Is(err, errWebSocketCompressedTooBig) {
 		err = connect.Errorf(connect.CodeResourceExhausted, "read message: %s", err).WithCause(err)
 	} else {
 		s.peerGone.Store(true)
@@ -373,20 +382,31 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 		http.Error(responseWriter, "no supported Connect subprotocol offered", http.StatusBadRequest)
 		return
 	}
-	hijacker := &websocketHijacker{ResponseWriter: responseWriter}
+	hijacker := &websocketHijacker{ResponseWriter: responseWriter, counter: newWebSocketByteCounter()}
 	// Accept checks the Origin and writes 403 for a cross-origin handshake
 	// that isn't allowed. Its OriginPatterns are globs, so they aren't used.
 	conn, err := websocket.Accept(hijacker, request, &websocket.AcceptOptions{
-		Subprotocols:       []string{subprotocol},
-		InsecureSkipVerify: websocketIsAllowedOrigin(request.Header, opts.websocketAllowedOrigins),
+		Subprotocols:         []string{subprotocol},
+		InsecureSkipVerify:   websocketIsAllowedOrigin(request.Header, opts.websocketAllowedOrigins),
+		CompressionMode:      websocketCompressionMode(opts),
+		CompressionThreshold: opts.compressMinBytes,
+		OnPingReceived: func(_ context.Context, payload []byte) bool {
+			hijacker.counter.uncount(len(payload), true)
+			return true
+		},
+		OnPongReceived: func(_ context.Context, payload []byte) {
+			hijacker.counter.uncount(len(payload), true)
+		},
 	})
 	if err != nil {
 		return
 	}
 	// net/http doesn't close hijacked connections, even after a panic.
 	defer func() { _ = conn.CloseNow() }()
-	// M is bounded like HTTP headers, whatever the message read limit.
-	conn.SetReadLimit(websocketReadLimit(http.DefaultMaxHeaderBytes))
+	var counter *websocketByteCounter
+	if negotiated, _ := websocketNegotiatedDeflate(responseWriter.Header()); negotiated {
+		counter = hijacker.counter
+	}
 
 	ctx, cancel := context.WithCancelCause(request.Context())
 	defer cancel(nil)
@@ -412,11 +432,14 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 		sendMaxBytes:  opts.sendMaxBytes,
 		conn:          conn,
 		netConn:       hijacker.conn,
+		counter:       counter,
 		codec:         codec,
 		info:          info,
 		singleRequest: spec.StreamType&connect.StreamTypeClient == 0,
 		messages:      make(chan websocketMessage),
 	}
+	// M is bounded like HTTP headers, whatever the message read limit.
+	stream.setReadLimit(websocketReadLimit(http.DefaultMaxHeaderBytes))
 	if timeoutErr != nil {
 		stream.finish(ctx, timeoutErr)
 		return
@@ -472,13 +495,17 @@ func (s *websocketServerStream) heartbeat() {
 type websocketHijacker struct {
 	http.ResponseWriter
 
-	conn net.Conn
+	conn    net.Conn
+	counter *websocketByteCounter
 }
 
 func (h *websocketHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, readWriter, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	if err != nil {
+		return conn, readWriter, err
+	}
 	h.conn = conn
-	return conn, readWriter, err
+	return &websocketCountingConn{Conn: conn, counter: h.counter}, readWriter, nil
 }
 
 // websocketRequestHeader validates the metadata and builds the RPC's
