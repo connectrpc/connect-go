@@ -17,6 +17,7 @@ package connecthttp
 import (
 	"iter"
 	"net/http"
+	"strings"
 
 	"connectrpc.com/connect/v2"
 )
@@ -144,4 +145,20 @@ func userHeaders(header *connect.Header) iter.Seq2[string, []string] {
 			}
 		}
 	}
+}
+
+// isHeaderFieldName reports whether name is a valid HTTP header field name,
+// a non-empty token as defined by RFC 9110.
+func isHeaderFieldName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		char := name[i]
+		isAlphanumeric := ('a' <= char && char <= 'z') || ('A' <= char && char <= 'Z') || ('0' <= char && char <= '9')
+		if !isAlphanumeric && strings.IndexByte("!#$%&'*+-.^_`|~", char) < 0 {
+			return false
+		}
+	}
+	return true
 }

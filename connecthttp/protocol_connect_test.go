@@ -666,11 +666,10 @@ func TestSetTimeout(t *testing.T) {
 			expectedError:    connect.NewError(connect.CodeInvalidArgument, `parse timeout: "123456789801234567890" has >10 digits`),
 		},
 	}
-	ch := connectHandler{}
 	// first, test not present
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
 	req.Header = http.Header{}
-	ctx, cancel, err := ch.SetTimeout(req)
+	ctx, cancel, err := connectSetTimeout(req)
 	assert.NotNil(t, ctx)
 	_, ok := ctx.Deadline()
 	assert.False(t, ok)
@@ -684,7 +683,7 @@ func TestSetTimeout(t *testing.T) {
 				req.Header = http.Header{
 					connectHeaderTimeout: []string{d.value},
 				}
-				ctx, cancel, err := ch.SetTimeout(req)
+				ctx, cancel, err := connectSetTimeout(req)
 				if d.expectedError != nil {
 					assert.Nil(t, ctx)
 					assert.Nil(t, cancel)

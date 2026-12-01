@@ -17,6 +17,7 @@ package connecthttp
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -36,7 +37,7 @@ import (
 
 func TestGRPCHandlerSender(t *testing.T) {
 	t.Parallel()
-	newConn := func(web bool) *grpcHandlerConn {
+	newStream := func(web, customHeader bool) (*serverStream, *httptest.ResponseRecorder) {
 		responseWriter := httptest.NewRecorder()
 		protobufCodec := &connectproto.BinaryCodec{}
 		request := httptest.NewRequestWithContext(
@@ -45,50 +46,80 @@ func TestGRPCHandlerSender(t *testing.T) {
 			"https://demo.example.com",
 			strings.NewReader(""),
 		)
-		return &grpcHandlerConn{
-			spec:     connect.Spec{},
-			web:      web,
-			protobuf: protobufCodec,
-			marshaler: grpcMarshaler{
-				envelopeWriter: envelopeWriter{
-					sender: writeSender{writer: responseWriter},
-					codec:  protobufCodec,
+		stream := &serverStream{
+			conn: &grpcHandlerConn{
+				web:      web,
+				protobuf: protobufCodec,
+				marshaler: grpcMarshaler{
+					envelopeWriter: envelopeWriter{
+						sender: writeSender{writer: responseWriter},
+						codec:  protobufCodec,
+					},
+				},
+				unmarshaler: grpcUnmarshaler{
+					envelopeReader: envelopeReader{
+						reader: request.Body,
+						codec:  protobufCodec,
+					},
+					web: web,
 				},
 			},
-			responseWriter:  responseWriter,
-			responseHeader:  make(http.Header),
-			responseTrailer: make(http.Header),
-			request:         request,
-			unmarshaler: grpcUnmarshaler{
-				envelopeReader: envelopeReader{
-					reader: request.Body,
-					codec:  protobufCodec,
-				},
-			},
+			request:        request,
+			responseWriter: responseWriter,
 		}
+		if customHeader {
+			stream.info.ResponseHeader().Set("Custom-Header", "foo")
+		}
+		stream.info.ResponseTrailer().Set("Custom-Trailer", "bar")
+		stream.info.ResponseTrailer().SetValues("Empty-Trailer", nil)
+		return stream, responseWriter
 	}
 	t.Run("web", func(t *testing.T) {
 		t.Parallel()
-		testGRPCHandlerConnMetadata(t, newConn(true))
+		stream, responseWriter := newStream(true, true)
+		testGRPCHandlerConnMetadata(t, stream)
+		// Custom headers rule out a trailers-only response, so the trailers
+		// are in the body.
+		assert.Equal(t, responseWriter.Header().Get("Custom-Header"), "foo")
+		assert.Equal(t, responseWriter.Header().Get(grpcHeaderStatus), "")
+		responseWriter.Body.Next(5) // skip flags and message length
+		assert.Equal(t, responseWriter.Body.String(), "grpc-status: 14\r\ngrpc-message: oh no\r\ncustom-trailer: bar\r\n")
+	})
+	t.Run("web_trailers_only", func(t *testing.T) {
+		t.Parallel()
+		stream, responseWriter := newStream(true, false)
+		testGRPCHandlerConnMetadata(t, stream)
+		assert.Equal(t, responseWriter.Header().Get(grpcHeaderStatus), "14")
+		assert.Equal(t, responseWriter.Header().Get(grpcHeaderMessage), "oh no")
+		assert.Equal(t, responseWriter.Header().Get("Custom-Trailer"), "bar")
+		_, hasEmptyTrailer := responseWriter.Header()["Empty-Trailer"]
+		assert.False(t, hasEmptyTrailer)
+		assert.Zero(t, responseWriter.Body.Len())
 	})
 	t.Run("http2", func(t *testing.T) {
 		t.Parallel()
-		testGRPCHandlerConnMetadata(t, newConn(false))
+		stream, responseWriter := newStream(false, true)
+		testGRPCHandlerConnMetadata(t, stream)
+		result := responseWriter.Result()
+		assert.Equal(t, result.Header.Get("Custom-Header"), "foo")
+		assert.Equal(t, result.Trailer, http.Header{
+			grpcHeaderStatus:  {"14"},
+			grpcHeaderMessage: {"oh no"},
+			"Custom-Trailer":  {"bar"},
+		})
 	})
 }
 
-func testGRPCHandlerConnMetadata(t *testing.T, conn handlerConnCloser) {
-	// Closing the sender shouldn't unpredictably mutate user-visible headers or
-	// trailers.
+func testGRPCHandlerConnMetadata(t *testing.T, stream *serverStream) {
+	// Closing the stream shouldn't mutate user-visible headers or trailers.
 	t.Helper()
-	expectHeaders := conn.ResponseHeader().Clone()
-	expectTrailers := conn.ResponseTrailer().Clone()
-	conn.Close(connect.NewError(connect.CodeUnavailable, "oh no"))
-	if diff := cmp.Diff(expectHeaders, conn.ResponseHeader()); diff != "" {
+	expectHeaders := http.Header(maps.Collect(stream.info.ResponseHeader().All())).Clone()
+	expectTrailers := http.Header(maps.Collect(stream.info.ResponseTrailer().All())).Clone()
+	stream.close(connect.NewError(connect.CodeUnavailable, "oh no"))
+	if diff := cmp.Diff(expectHeaders, http.Header(maps.Collect(stream.info.ResponseHeader().All()))); diff != "" {
 		t.Errorf("headers changed:\n%s", diff)
 	}
-	gotTrailers := conn.ResponseTrailer()
-	if diff := cmp.Diff(expectTrailers, gotTrailers); diff != "" {
+	if diff := cmp.Diff(expectTrailers, http.Header(maps.Collect(stream.info.ResponseTrailer().All()))); diff != "" {
 		t.Errorf("trailers changed:\n%s", diff)
 	}
 }
@@ -190,21 +221,41 @@ func TestGRPCPercentDecodingInvalid(t *testing.T) {
 
 func TestGRPCWebTrailerMarshalling(t *testing.T) {
 	t.Parallel()
-	responseWriter := httptest.NewRecorder()
-	marshaler := grpcMarshaler{
-		envelopeWriter: envelopeWriter{
-			sender: writeSender{writer: responseWriter},
-		},
+	protobufCodec := &connectproto.BinaryCodec{}
+	marshal := func(t *testing.T, trailer *connect.Header, err error) string {
+		t.Helper()
+		responseWriter := httptest.NewRecorder()
+		marshaler := grpcMarshaler{
+			envelopeWriter: envelopeWriter{
+				sender: writeSender{writer: responseWriter},
+			},
+		}
+		assert.Nil(t, marshaler.MarshalWebTrailers(trailer, protobufCodec, err))
+		responseWriter.Body.Next(5) // skip flags and message length
+		return responseWriter.Body.String()
 	}
-	trailer := http.Header{}
-	trailer.Add("grpc-status", "0")
-	trailer.Add("Grpc-Message", "Foo")
-	trailer.Add("User-Provided", "bar")
-	err := marshaler.MarshalWebTrailers(trailer)
-	assert.Nil(t, err)
-	responseWriter.Body.Next(5) // skip flags and message length
-	marshalled := responseWriter.Body.String()
-	assert.Equal(t, marshalled, "grpc-message: Foo\r\ngrpc-status: 0\r\nuser-provided: bar\r\n")
+	t.Run("ok", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, marshal(t, nil, nil), "grpc-status: 0\r\n")
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+		var trailer connect.Header
+		trailer.Set("User-Provided", "bar")
+		trailer.Set(grpcHeaderStatus, "13") // protocol headers are dropped
+		got := marshal(t, &trailer, connect.NewError(connect.CodeNotFound, "Foo"))
+		assert.Equal(t, got, "grpc-status: 5\r\ngrpc-message: Foo\r\nuser-provided: bar\r\n")
+	})
+	t.Run("sanitized", func(t *testing.T) {
+		t.Parallel()
+		// Like http.Header.Write, invalid keys are dropped and newlines in
+		// values can't start a new trailer.
+		var trailer connect.Header
+		trailer.SetValues("Bad Key", []string{"dropped"})
+		trailer.SetValues("User-Provided", []string{" bar\r\nInjected: baz\n"})
+		got := marshal(t, &trailer, nil)
+		assert.Equal(t, got, "grpc-status: 0\r\nuser-provided: bar  Injected: baz\r\n")
+	})
 }
 
 func BenchmarkGRPCPercentEncoding(b *testing.B) {
