@@ -544,7 +544,7 @@ func TestConnectUnaryGetURLQueryOrder(t *testing.T) {
 				compressionName: compressionName,
 			},
 			stableCodec: codec,
-			duplexCall:  &duplexHTTPCall{request: req},
+			request:     req,
 		}
 	}
 	jsonCodec := &connectproto.JSONCodec{}
