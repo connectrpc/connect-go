@@ -160,6 +160,38 @@ func TestHandler_ServeHTTP(t *testing.T) {
 		assert.Equal(t, resp.Header.Get("Allow"), http.MethodPost)
 	})
 
+	t.Run("get_method_not_allowed", func(t *testing.T) {
+		t.Parallel()
+		request, err := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPut,
+			server.URL()+pingProcedure,
+			strings.NewReader(""),
+		)
+		assert.Nil(t, err)
+		resp, err := client.Do(request)
+		assert.Nil(t, err)
+		defer resp.Body.Close()
+		assert.Equal(t, resp.StatusCode, http.StatusMethodNotAllowed)
+		assert.Equal(t, resp.Header.Get("Allow"), "GET, POST")
+	})
+
+	t.Run("get_method_grpc_encoding", func(t *testing.T) {
+		t.Parallel()
+		// GET is only for Connect, even if the encoding names a gRPC codec.
+		request, err := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodGet,
+			server.URL()+pingProcedure+`?encoding=grpc&message=`,
+			strings.NewReader(""),
+		)
+		assert.Nil(t, err)
+		resp, err := client.Do(request)
+		assert.Nil(t, err)
+		defer resp.Body.Close()
+		assert.Equal(t, resp.StatusCode, http.StatusUnsupportedMediaType)
+	})
+
 	t.Run("unsupported_content_type", func(t *testing.T) {
 		t.Parallel()
 		request, err := http.NewRequestWithContext(
