@@ -50,17 +50,18 @@ const (
 // after the handler returns or when the RPC fails before dispatch. Writes end
 // websocketCloseGrace after ctx.
 type websocketServerStream struct {
-	ctx           context.Context //nolint:containedctx // the stream is the RPC's lifetime
-	ioCtx         context.Context //nolint:containedctx // ends shortly after ctx, see websocketGraceContext
-	cancel        context.CancelCauseFunc
-	sendMaxBytes  int
-	conn          *websocket.Conn
-	netConn       net.Conn
-	counter       *websocketByteCounter
-	codec         connect.Codec
-	info          *connect.CallInfo
-	singleRequest bool
-	messages      chan websocketMessage
+	ctx          context.Context //nolint:containedctx // the stream is the RPC's lifetime
+	ioCtx        context.Context //nolint:containedctx // ends shortly after ctx, see websocketGraceContext
+	cancel       context.CancelCauseFunc
+	sendMaxBytes int
+	conn         *websocket.Conn
+	netConn      net.Conn
+	counter      *websocketByteCounter
+	compressed   bool
+	readCtx      context.Context //nolint:containedctx // ctx without its cancelation
+	codec        connect.Codec
+	info         *connect.CallInfo
+	messages     chan websocketMessage
 
 	peerGone          atomic.Bool
 	lastWriteUnixNano atomic.Int64
@@ -75,13 +76,7 @@ type websocketMessage struct {
 }
 
 func (s *websocketServerStream) Receive(msg any) error {
-	if !s.singleRequest {
-		return s.receive(msg)
-	}
-	if s.receivedEnd {
-		return io.EOF
-	}
-	return receiveExactlyOne(s.receive, msg, "request")
+	return s.receive(msg)
 }
 
 func (s *websocketServerStream) SendHeaders() error {
@@ -243,7 +238,9 @@ func (s *websocketServerStream) close(code websocket.StatusCode) {
 
 func (s *websocketServerStream) setReadLimit(readLimit int64) {
 	s.conn.SetReadLimit(readLimit)
-	s.counter.setReadLimit(readLimit)
+	if s.compressed {
+		s.counter.setReadLimit(readLimit)
+	}
 }
 
 // encodeEndStream writes S into buffer. Over sendMaxBytes it falls back to
@@ -305,7 +302,7 @@ func (s *websocketServerStream) read(readMaxBytes int) {
 }
 
 func (s *websocketServerStream) readMessage(buffer *bytes.Buffer) (byte, error) {
-	messageType, err := websocketReadMessage(context.WithoutCancel(s.ctx), s.conn, s.counter, buffer)
+	messageType, err := websocketReadMessage(s.readCtx, s.conn, s.counter, buffer)
 	if err != nil {
 		return 0, s.connectionEnded(err)
 	}
@@ -382,7 +379,8 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 		http.Error(responseWriter, "no supported Connect subprotocol offered", http.StatusBadRequest)
 		return
 	}
-	hijacker := &websocketHijacker{ResponseWriter: responseWriter, counter: newWebSocketByteCounter()}
+	hijacker := &websocketHijacker{ResponseWriter: responseWriter}
+	hijacker.counter.setReadLimit(-1)
 	// Accept checks the Origin and writes 403 for a cross-origin handshake
 	// that isn't allowed. Its OriginPatterns are globs, so they aren't used.
 	conn, err := websocket.Accept(hijacker, request, &websocket.AcceptOptions{
@@ -390,23 +388,12 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 		InsecureSkipVerify:   websocketIsAllowedOrigin(request.Header, opts.websocketAllowedOrigins),
 		CompressionMode:      websocketCompressionMode(opts),
 		CompressionThreshold: opts.compressMinBytes,
-		OnPingReceived: func(_ context.Context, payload []byte) bool {
-			hijacker.counter.uncount(len(payload), true)
-			return true
-		},
-		OnPongReceived: func(_ context.Context, payload []byte) {
-			hijacker.counter.uncount(len(payload), true)
-		},
 	})
 	if err != nil {
 		return
 	}
 	// net/http doesn't close hijacked connections, even after a panic.
 	defer func() { _ = conn.CloseNow() }()
-	var counter *websocketByteCounter
-	if negotiated, _ := websocketNegotiatedDeflate(responseWriter.Header()); negotiated {
-		counter = hijacker.counter
-	}
 
 	ctx, cancel := context.WithCancelCause(request.Context())
 	defer cancel(nil)
@@ -426,25 +413,30 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 	info.RequestEncoding = connect.CompressionNameIdentity
 	info.ResponseEncoding = connect.CompressionNameIdentity
 	stream := &websocketServerStream{
-		ctx:           ctx,
-		ioCtx:         ioCtx,
-		cancel:        cancel,
-		sendMaxBytes:  opts.sendMaxBytes,
-		conn:          conn,
-		netConn:       hijacker.conn,
-		counter:       counter,
-		codec:         codec,
-		info:          info,
-		singleRequest: spec.StreamType&connect.StreamTypeClient == 0,
-		messages:      make(chan websocketMessage),
+		ctx:          ctx,
+		ioCtx:        ioCtx,
+		readCtx:      context.WithoutCancel(ctx),
+		cancel:       cancel,
+		sendMaxBytes: opts.sendMaxBytes,
+		conn:         conn,
+		netConn:      hijacker.conn,
+		counter:      &hijacker.counter,
+		codec:        codec,
+		info:         info,
+		messages:     make(chan websocketMessage),
 	}
+	stream.compressed, _ = websocketNegotiatedDeflate(responseWriter.Header())
 	// M is bounded like HTTP headers, whatever the message read limit.
 	stream.setReadLimit(websocketReadLimit(http.DefaultMaxHeaderBytes))
+	if spec.StreamType&connect.StreamTypeClient == 0 {
+		stream.finish(ctx, connect.NewError(connect.CodeUnimplemented, "WebSocket supports only client and bidi streaming RPCs"))
+		return
+	}
 	if timeoutErr != nil {
 		stream.finish(ctx, timeoutErr)
 		return
 	}
-	go stream.read(opts.readMaxBytes) //nolint:contextcheck // the stream holds ctx
+	go stream.read(opts.readMaxBytes)
 	metadata, metadataKeys, err := stream.receiveMetadata()
 	if err != nil {
 		stream.finish(ctx, err)
@@ -495,8 +487,9 @@ func (s *websocketServerStream) heartbeat() {
 type websocketHijacker struct {
 	http.ResponseWriter
 
-	conn    net.Conn
-	counter *websocketByteCounter
+	conn     net.Conn
+	counting websocketCountingConn
+	counter  websocketByteCounter
 }
 
 func (h *websocketHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -505,7 +498,8 @@ func (h *websocketHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return conn, readWriter, err
 	}
 	h.conn = conn
-	return &websocketCountingConn{Conn: conn, counter: h.counter}, readWriter, nil
+	h.counting = websocketCountingConn{Conn: conn, counter: &h.counter}
+	return &h.counting, readWriter, nil
 }
 
 // websocketRequestHeader validates the metadata and builds the RPC's

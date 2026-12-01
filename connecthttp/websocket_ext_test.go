@@ -43,13 +43,23 @@ import (
 	"connectrpc.com/connect/v2/internal/memhttp"
 	"connectrpc.com/connect/v2/internal/memhttp/memhttptest"
 	"github.com/coder/websocket"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 func TestWebSocketRoundTrip(t *testing.T) {
 	t.Parallel()
 	sharedServer := newWebSocketServer(t, pingServer{checkMetadata: true}, connecthttp.WithWebSocketAllowedHeaders(clientHeader))
-	server := newWebSocketServer(t, &websocketPingServer{pingServer: pingServer{includeErrorDetails: true}})
+	server := newWebSocketServer(t, &websocketPingServer{})
+	errorServer := newWebSocketServer(t, &pluggablePingServer{
+		cumSum: func(context.Context, pingv1connect.PingServiceCumSumServerStream) error {
+			detail, err := connectproto.NewErrorDetail(&pingv1.FailRequest{})
+			if err != nil {
+				return err
+			}
+			return connect.NewError(connect.CodeResourceExhausted, "oh no").WithDetail(detail)
+		},
+	})
 	for _, codec := range []string{connect.CodecNameProto, connect.CodecNameJSON} {
 		t.Run(codec, func(t *testing.T) {
 			t.Parallel()
@@ -60,11 +70,14 @@ func TestWebSocketRoundTrip(t *testing.T) {
 				))
 			}
 			sharedClient := pingv1connect.NewPingServiceClient(newClient(sharedServer))
-			connectClient := newClient(server)
-			client := pingv1connect.NewPingServiceClient(connectClient)
+			client := pingv1connect.NewPingServiceClient(newClient(server))
 			t.Run("unary", func(t *testing.T) {
 				t.Parallel()
 				testUnary(t, sharedClient)
+				ctx, info := connect.NewClientContext(t.Context())
+				_, err := client.Ping(ctx, &pingv1.PingRequest{})
+				assert.Nil(t, err)
+				assert.Equal(t, info.Protocol, connect.ProtocolNameConnect)
 			})
 			t.Run("client_stream", func(t *testing.T) {
 				t.Parallel()
@@ -81,7 +94,7 @@ func TestWebSocketRoundTrip(t *testing.T) {
 			t.Run("call_info", func(t *testing.T) {
 				t.Parallel()
 				ctx, info := connect.NewClientContext(t.Context())
-				_, err := client.Ping(ctx, &pingv1.PingRequest{Number: 7, Text: "hello"})
+				_, err := callSum(ctx, client)
 				assert.Nil(t, err)
 				assert.Equal(t, info.Protocol, "connect-websocket")
 				assert.Equal(t, info.Codec, codec)
@@ -93,7 +106,9 @@ func TestWebSocketRoundTrip(t *testing.T) {
 			})
 			t.Run("error", func(t *testing.T) {
 				t.Parallel()
-				_, err := client.Fail(t.Context(), &pingv1.FailRequest{Code: int32(connect.CodeResourceExhausted)})
+				stream, err := pingv1connect.NewPingServiceClient(newClient(errorServer)).CumSum(t.Context())
+				assert.Nil(t, err)
+				_, err = stream.Receive()
 				var connectErr *connect.Error
 				assert.True(t, errors.As(err, &connectErr))
 				assert.Equal(t, connectErr.Code(), connect.CodeResourceExhausted)
@@ -104,25 +119,17 @@ func TestWebSocketRoundTrip(t *testing.T) {
 				t.Parallel()
 				ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 				defer cancel()
-				_, err := client.Ping(ctx, &pingv1.PingRequest{Text: "sleep"})
-				assert.Equal(t, connect.CodeOf(err), connect.CodeDeadlineExceeded)
-			})
-			t.Run("send_without_close_send", func(t *testing.T) {
-				t.Parallel()
-				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-				defer cancel()
-				spec := connect.Spec{StreamType: connect.StreamTypeServer, Procedure: pingv1connect.PingServiceCountUpProcedure}
-				stream, err := connectClient.CallClientStream(ctx, spec)
+				stream, err := client.CumSum(ctx)
 				assert.Nil(t, err)
-				assert.Nil(t, stream.Send(&pingv1.CountUpRequest{Number: 1}))
-				var response pingv1.CountUpResponse
-				assert.Nil(t, stream.Receive(&response))
-				assert.Equal(t, response.GetNumber(), 1)
+				_, err = stream.Receive()
+				assert.Equal(t, connect.CodeOf(err), connect.CodeDeadlineExceeded)
 			})
 			t.Run("send_max_bytes", func(t *testing.T) {
 				t.Parallel()
 				client := pingv1connect.NewPingServiceClient(newClient(server, connecthttp.WithSendMaxBytes(4)))
-				_, err := client.Ping(t.Context(), &pingv1.PingRequest{Text: "too long"})
+				stream, err := client.Sum(t.Context())
+				assert.Nil(t, err)
+				err = stream.Send(&pingv1.SumRequest{Number: 1 << 40})
 				assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
 			})
 			t.Run("cancel_before_close_send", func(t *testing.T) {
@@ -145,11 +152,15 @@ func TestWebSocketWire(t *testing.T) {
 	limitedServer := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithSendMaxBytes(8), connecthttp.WithReadMaxBytes(1024))
 	readLimitServer := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithReadMaxBytes(64))
 	ignoreSendErrorServer := newWebSocketServer(t, &pluggablePingServer{
-		countUp: func(ctx context.Context, request *pingv1.CountUpRequest, stream pingv1connect.PingServiceCountUpServerStream) error {
+		cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
 			info, _ := connect.CallInfoForServerContext(ctx)
 			info.ResponseHeader().Set("Connect-Custom", "1")
+			request, err := stream.Receive()
+			if err != nil {
+				return err
+			}
 			for i := range request.GetNumber() {
-				_ = stream.Send(&pingv1.CountUpResponse{Number: i + 1})
+				_ = stream.Send(&pingv1.CumSumResponse{Sum: i + 1})
 			}
 			return nil
 		},
@@ -175,11 +186,7 @@ func TestWebSocketWire(t *testing.T) {
 		},
 	})
 	sendHeadersServer := newWebSocketServer(t, &pluggablePingServer{
-		countUp: func(
-			ctx context.Context,
-			request *pingv1.CountUpRequest,
-			stream pingv1connect.PingServiceCountUpServerStream,
-		) error {
+		cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
 			info, _ := connect.CallInfoForServerContext(ctx)
 			info.ResponseHeader().Set("X-B", "2")
 			info.ResponseHeader().Set("X-A", "1")
@@ -187,13 +194,19 @@ func TestWebSocketWire(t *testing.T) {
 				return err
 			}
 			info.ResponseHeader().Set("X-Late", "1")
+			request, err := stream.Receive()
+			if err != nil {
+				return err
+			}
 			for i := range request.GetNumber() {
-				if err := stream.Send(&pingv1.CountUpResponse{Number: i + 1}); err != nil {
+				if err := stream.Send(&pingv1.CumSumResponse{Sum: i + 1}); err != nil {
 					return err
 				}
 			}
 			return nil
 		},
+	})
+	lateHeadersServer := newWebSocketServer(t, &pluggablePingServer{
 		cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
 			<-ctx.Done()
 			info, _ := connect.CallInfoForServerContext(ctx)
@@ -203,7 +216,7 @@ func TestWebSocketWire(t *testing.T) {
 	})
 	bigTrailer := strings.Repeat("a", 32)
 	endStreamLimitServer := newWebSocketServer(t, &pluggablePingServer{
-		ping: func(ctx context.Context, _ *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+		sum: func(ctx context.Context, _ pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
 			info, _ := connect.CallInfoForServerContext(ctx)
 			info.ResponseTrailer().Set("X-Big", bigTrailer)
 			detail, err := connectproto.NewErrorDetail(&pingv1.FailRequest{})
@@ -224,19 +237,21 @@ func TestWebSocketWire(t *testing.T) {
 				if err := next(ctx, spec, stream); err != nil {
 					return err
 				}
-				if err := stream.Receive(&pingv1.PingRequest{}); !errors.Is(err, io.EOF) {
+				if err := stream.Receive(&pingv1.CumSumRequest{}); !errors.Is(err, io.EOF) {
 					return connect.Errorf(connect.CodeInternal, "Receive after end of stream returned %v", err)
 				}
 				return nil
 			}
 		},
 	), &websocketPingServer{})
-	pingRequest := `{"number":"7"}`
+	request := `{"number":"7"}`
+	response := `{"sum":"7"}`
 	decodeError := func(cause string) websocketFrame {
 		message, err := json.Marshal("protocol error: unmarshal message: " + cause)
 		assert.Nil(t, err)
 		return textFrame(`S{"error":{"code":"invalid_argument","message":` + string(message) + `}}`)
 	}
+	unsupported := textFrame(`S{"error":{"code":"unimplemented","message":"WebSocket supports only client and bidi streaming RPCs"}}`)
 	jsonDecodeError := decodeError("zero-length payload is not a valid JSON object")
 	// protobuf-go varies the spacing in its error messages between builds.
 	protoDecodeError := decodeError(proto.Unmarshal([]byte{0xff}, &pingv1.SumRequest{}).Error())
@@ -253,8 +268,8 @@ func TestWebSocketWire(t *testing.T) {
 	}{
 		{
 			name: "json",
-			send: []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("C")},
-			want: []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("S{}")},
+			send: []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
+			want: []websocketFrame{textFrame("M[]"), textFrame("B" + response), textFrame("S{}")},
 		},
 		{
 			name:        "proto",
@@ -263,42 +278,16 @@ func TestWebSocketWire(t *testing.T) {
 			want:        []websocketFrame{textFrame("M[]"), binaryFrame("B\x08\x07"), textFrame("S{}")},
 		},
 		{
-			name: "unary_two_bodies",
-			send: []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("B" + pingRequest)},
-			want: []websocketFrame{
-				textFrame("M[]"),
-				textFrame(`S{"error":{"code":"unimplemented","message":"unary request has multiple messages"}}`),
-			},
+			name:      "unary",
+			procedure: pingv1connect.PingServicePingProcedure,
+			send:      []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
+			want:      []websocketFrame{textFrame("M[]"), unsupported},
 		},
 		{
-			name: "unary_no_body",
-			send: []websocketFrame{textFrame("M[]"), textFrame("C")},
-			want: []websocketFrame{
-				textFrame("M[]"),
-				textFrame(`S{"error":{"code":"unimplemented","message":"unary request has zero messages"}}`),
-			},
-		},
-		{
-			name:      "server_stream_two_bodies",
+			name:      "server_stream",
 			procedure: pingv1connect.PingServiceCountUpProcedure,
-			send: []websocketFrame{
-				textFrame("M[]"),
-				textFrame(`B{"number":"1"}`),
-				textFrame(`B{"number":"1"}`),
-			},
-			want: []websocketFrame{
-				textFrame("M[]"),
-				textFrame(`S{"error":{"code":"unimplemented","message":"unary request has multiple messages"}}`),
-			},
-		},
-		{
-			name:      "server_stream_no_body",
-			procedure: pingv1connect.PingServiceCountUpProcedure,
-			send:      []websocketFrame{textFrame("M[]"), textFrame("C")},
-			want: []websocketFrame{
-				textFrame("M[]"),
-				textFrame(`S{"error":{"code":"unimplemented","message":"unary request has zero messages"}}`),
-			},
+			send:      []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
+			want:      []websocketFrame{textFrame("M[]"), unsupported},
 		},
 		{
 			name:       "invalid_utf8",
@@ -306,11 +295,12 @@ func TestWebSocketWire(t *testing.T) {
 			wantStatus: websocket.StatusInvalidFramePayloadData,
 		},
 		{
-			name: "invalid_response_metadata",
-			send: []websocketFrame{textFrame("M[]"), textFrame(`B{"text":"bad-metadata"}`), textFrame("C")},
+			name:   "invalid_response_metadata",
+			server: newWebSocketServer(t, &websocketPingServer{behavior: "bad-metadata"}),
+			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame(`M[["x-ok","1"]]`),
-				textFrame(`B{"text":"bad-metadata"}`),
+				textFrame("B" + response),
 				textFrame(`S{"metadata":{"x-ok":["1"]}}`),
 			},
 		},
@@ -324,28 +314,27 @@ func TestWebSocketWire(t *testing.T) {
 			wantStatus: websocket.StatusProtocolError,
 		},
 		{
-			name: "connect_response_header",
-			send: []websocketFrame{textFrame("M[]"), textFrame(`B{"text":"connect-header"}`), textFrame("C")},
+			name:   "connect_response_header",
+			server: newWebSocketServer(t, &websocketPingServer{behavior: "connect-header"}),
+			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame(`M[["x-ok","1"]]`),
 				textFrame(`S{"error":{"code":"internal","message":"response header \"connect-custom\" is reserved for the protocol"}}`),
 			},
 		},
 		{
-			name:      "connect_response_header_send_error_ignored",
-			server:    ignoreSendErrorServer,
-			procedure: pingv1connect.PingServiceCountUpProcedure,
-			send:      []websocketFrame{textFrame("M[]"), textFrame(`B{"number":"2"}`), textFrame("C")},
+			name:   "connect_response_header_send_error_ignored",
+			server: ignoreSendErrorServer,
+			send:   []websocketFrame{textFrame("M[]"), textFrame(`B{"number":"2"}`), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"internal","message":"response header \"connect-custom\" is reserved for the protocol"}}`),
 			},
 		},
 		{
-			name:      "connect_response_header_no_messages",
-			server:    ignoreSendErrorServer,
-			procedure: pingv1connect.PingServiceCountUpProcedure,
-			send:      []websocketFrame{textFrame("M[]"), textFrame(`B{}`), textFrame("C")},
+			name:   "connect_response_header_no_messages",
+			server: ignoreSendErrorServer,
+			send:   []websocketFrame{textFrame("M[]"), textFrame(`B{}`), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"internal",` +
@@ -353,38 +342,36 @@ func TestWebSocketWire(t *testing.T) {
 			},
 		},
 		{
-			name: "empty_response_metadata",
-			send: []websocketFrame{textFrame("M[]"), textFrame(`B{"text":"empty-metadata"}`), textFrame("C")},
-			want: []websocketFrame{textFrame("M[]"), textFrame(`B{"text":"empty-metadata"}`), textFrame("S{}")},
+			name:   "empty_response_metadata",
+			server: newWebSocketServer(t, &websocketPingServer{behavior: "empty-metadata"}),
+			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
+			want:   []websocketFrame{textFrame("M[]"), textFrame("B" + response), textFrame("S{}")},
 		},
 		{
-			name:      "send_headers",
-			server:    sendHeadersServer,
-			procedure: pingv1connect.PingServiceCountUpProcedure,
-			send:      []websocketFrame{textFrame("M[]"), textFrame(`B{"number":"2"}`), textFrame("C")},
+			name:   "send_headers",
+			server: sendHeadersServer,
+			send:   []websocketFrame{textFrame("M[]"), textFrame(`B{"number":"2"}`), textFrame("C")},
 			want: []websocketFrame{
 				textFrame(`M[["x-a","1"],["x-b","2"]]`),
-				textFrame(`B{"number":"1"}`),
-				textFrame(`B{"number":"2"}`),
+				textFrame(`B{"sum":"1"}`),
+				textFrame(`B{"sum":"2"}`),
 				textFrame("S{}"),
 			},
 		},
 		{
-			name:      "send_headers_after_deadline",
-			server:    sendHeadersServer,
-			procedure: pingv1connect.PingServiceCumSumProcedure,
-			query:     "?connect-timeout-ms=10",
-			send:      []websocketFrame{textFrame("M[]"), textFrame("C")},
+			name:   "send_headers_after_deadline",
+			server: lateHeadersServer,
+			query:  "?connect-timeout-ms=10",
+			send:   []websocketFrame{textFrame("M[]"), textFrame("C")},
 			want: []websocketFrame{
 				textFrame(`M[["x-send-headers","deadline_exceeded"]]`),
 				textFrame(`S{"error":{"code":"deadline_exceeded","message":"context deadline exceeded"}}`),
 			},
 		},
 		{
-			name:      "end_stream_over_send_max_bytes",
-			server:    endStreamLimitServer,
-			procedure: pingv1connect.PingServiceCumSumProcedure,
-			send:      []websocketFrame{textFrame("M[]"), textFrame("C")},
+			name:   "end_stream_over_send_max_bytes",
+			server: endStreamLimitServer,
+			send:   []websocketFrame{textFrame("M[]"), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"resource_exhausted",` +
@@ -392,23 +379,17 @@ func TestWebSocketWire(t *testing.T) {
 			},
 		},
 		{
-			name:   "end_stream_error_over_send_max_bytes",
-			server: endStreamLimitServer,
-			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("C")},
-			want:   []websocketFrame{textFrame("M[]"), textFrame(`S{"error":{"code":"aborted","message":"failed"}}`)},
+			name:      "end_stream_error_over_send_max_bytes",
+			server:    endStreamLimitServer,
+			procedure: pingv1connect.PingServiceSumProcedure,
+			send:      []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
+			want:      []websocketFrame{textFrame("M[]"), textFrame(`S{"error":{"code":"aborted","message":"failed"}}`)},
 		},
 		{
-			name:   "receive_after_end_unary",
+			name:   "receive_after_end",
 			server: receiveAfterEndServer,
-			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("C")},
-			want:   []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("S{}")},
-		},
-		{
-			name:      "receive_after_end_bidi",
-			server:    receiveAfterEndServer,
-			procedure: pingv1connect.PingServiceCumSumProcedure,
-			send:      []websocketFrame{textFrame("M[]"), textFrame(`B{"number":"1"}`), textFrame("C")},
-			want:      []websocketFrame{textFrame("M[]"), textFrame(`B{"sum":"1"}`), textFrame("S{}")},
+			send:   []websocketFrame{textFrame("M[]"), textFrame(`B{"number":"1"}`), textFrame("C")},
+			want:   []websocketFrame{textFrame("M[]"), textFrame(`B{"sum":"1"}`), textFrame("S{}")},
 		},
 		{
 			name: "end_stream_before_metadata",
@@ -420,26 +401,27 @@ func TestWebSocketWire(t *testing.T) {
 			wantStatus: websocket.StatusProtocolError,
 		},
 		{
-			name: "connect_response_trailer",
-			send: []websocketFrame{textFrame("M[]"), textFrame(`B{"text":"connect-trailer"}`), textFrame("C")},
+			name:   "connect_response_trailer",
+			server: newWebSocketServer(t, &websocketPingServer{behavior: "connect-trailer"}),
+			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
-				textFrame(`B{"text":"connect-trailer"}`),
+				textFrame("B" + response),
 				textFrame(`S{"error":{"code":"internal","message":"response trailer \"connect-custom\" is reserved for the protocol"},"metadata":{"x-ok":["1"]}}`),
 			},
 		},
 		{
 			name:   "send_max_bytes",
 			server: limitedServer,
-			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("C")},
+			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
-				textFrame(`S{"error":{"code":"resource_exhausted","message":"message size 14 exceeds sendMaxBytes 8"}}`),
+				textFrame(`S{"error":{"code":"resource_exhausted","message":"message size 11 exceeds sendMaxBytes 8"}}`),
 			},
 		},
 		{
 			name: "missing_metadata",
-			send: []websocketFrame{textFrame("B" + pingRequest), textFrame("C")},
+			send: []websocketFrame{textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"internal","message":"protocol error: first message is B, expected M"}}`),
@@ -448,7 +430,7 @@ func TestWebSocketWire(t *testing.T) {
 		},
 		{
 			name: "reserved_metadata",
-			send: []websocketFrame{textFrame(`M[["cookie","a"]]`), textFrame("B" + pingRequest), textFrame("C")},
+			send: []websocketFrame{textFrame(`M[["cookie","a"]]`), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"internal","message":"protocol error: M message key \"cookie\" is reserved"}}`),
@@ -458,7 +440,7 @@ func TestWebSocketWire(t *testing.T) {
 		{
 			name:   "metadata_not_on_allow_list",
 			server: readLimitServer, // has no allow list
-			send:   []websocketFrame{textFrame(`M[["x-forwarded-for","10.0.0.1"]]`), textFrame("B" + pingRequest), textFrame("C")},
+			send:   []websocketFrame{textFrame(`M[["x-forwarded-for","10.0.0.1"]]`), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"internal","message":"protocol error: M message key \"x-forwarded-for\" is not on the server's allow list"}}`),
@@ -466,9 +448,8 @@ func TestWebSocketWire(t *testing.T) {
 			wantStatus: websocket.StatusProtocolError,
 		},
 		{
-			name:      "end_stream_from_client",
-			procedure: pingv1connect.PingServiceCumSumProcedure,
-			send:      []websocketFrame{textFrame("M[]"), textFrame("S{}")},
+			name: "end_stream_from_client",
+			send: []websocketFrame{textFrame("M[]"), textFrame("S{}")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"internal","message":"protocol error: unexpected S message from client"}}`),
@@ -476,8 +457,9 @@ func TestWebSocketWire(t *testing.T) {
 			wantStatus: websocket.StatusProtocolError,
 		},
 		{
-			name: "message_after_end_stream",
-			send: []websocketFrame{textFrame("M[]"), textFrame(`B{"text":"sleep"}`), textFrame("C"), textFrame(`B{}`)},
+			name:   "message_after_end_stream",
+			server: newWebSocketServer(t, &websocketPingServer{behavior: "sleep"}),
+			send:   []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C"), textFrame(`B{}`)},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"internal","message":"protocol error: B message after C"}}`),
@@ -487,20 +469,20 @@ func TestWebSocketWire(t *testing.T) {
 		{
 			name:   "metadata_replaces_handshake_header",
 			header: http.Header{"X-Test": {"handshake"}},
-			send:   []websocketFrame{textFrame(`M[["x-test","metadata"]]`), textFrame("B" + pingRequest), textFrame("C")},
+			send:   []websocketFrame{textFrame(`M[["x-test","metadata"]]`), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame(`M[["x-test","metadata"]]`),
-				textFrame("B" + pingRequest),
+				textFrame("B" + response),
 				textFrame(`S{"metadata":{"x-test":["metadata"]}}`),
 			},
 		},
 		{
 			name:   "metadata_combined_with_handshake",
 			header: http.Header{"X-Other": {"handshake"}},
-			send:   []websocketFrame{textFrame(`M[["x-test","metadata"]]`), textFrame("B" + pingRequest), textFrame("C")},
+			send:   []websocketFrame{textFrame(`M[["x-test","metadata"]]`), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame(`M[["x-test","metadata"]]`),
-				textFrame("B" + pingRequest),
+				textFrame("B" + response),
 				textFrame(`S{"metadata":{"x-test":["metadata"]}}`),
 			},
 		},
@@ -515,7 +497,7 @@ func TestWebSocketWire(t *testing.T) {
 		{
 			name:  "zero_timeout",
 			query: "?connect-timeout-ms=0",
-			send:  []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("C")},
+			send:  []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"deadline_exceeded","message":"context deadline exceeded"}}`),
@@ -524,7 +506,7 @@ func TestWebSocketWire(t *testing.T) {
 		{
 			name:  "malformed_timeout",
 			query: "?connect-timeout-ms=1%zz",
-			send:  []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("C")},
+			send:  []websocketFrame{textFrame("M[]"), textFrame("B" + request), textFrame("C")},
 			want: []websocketFrame{
 				textFrame("M[]"),
 				textFrame(`S{"error":{"code":"invalid_argument","message":"parse timeout: invalid URL escape \"%zz\""}}`),
@@ -605,17 +587,17 @@ func TestWebSocketWire(t *testing.T) {
 			server: readLimitServer,
 			send: []websocketFrame{
 				textFrame("M[]"),
-				textFrame("B" + pingRequest + strings.Repeat(" ", 50)),
+				textFrame("B" + request + strings.Repeat(" ", 50)),
 				textFrame("C"),
 			},
-			want: []websocketFrame{textFrame("M[]"), textFrame("B" + pingRequest), textFrame("S{}")},
+			want: []websocketFrame{textFrame("M[]"), textFrame("B" + response), textFrame("S{}")},
 		},
 		{
 			name:   "read_max_bytes_over_limit",
 			server: readLimitServer,
 			send: []websocketFrame{
 				textFrame("M[]"),
-				textFrame("B" + pingRequest + strings.Repeat(" ", 51)),
+				textFrame("B" + request + strings.Repeat(" ", 51)),
 				textFrame("C"),
 			},
 			wantStatus: websocket.StatusMessageTooBig,
@@ -629,11 +611,7 @@ func TestWebSocketWire(t *testing.T) {
 				binaryFrame("B\x12\x3e" + strings.Repeat("a", 62)),
 				textFrame("C"),
 			},
-			want: []websocketFrame{
-				textFrame("M[]"),
-				binaryFrame("B\x12\x3e" + strings.Repeat("a", 62)),
-				textFrame("S{}"),
-			},
+			want: []websocketFrame{textFrame("M[]"), binaryFrame("B"), textFrame("S{}")},
 		},
 		{
 			name:        "read_max_bytes_over_limit_proto",
@@ -664,7 +642,7 @@ func TestWebSocketWire(t *testing.T) {
 			if test.server != nil {
 				testServer = test.server
 			}
-			procedure := pingv1connect.PingServicePingProcedure
+			procedure := pingv1connect.PingServiceCumSumProcedure
 			if test.procedure != "" {
 				procedure = test.procedure
 			}
@@ -725,20 +703,6 @@ func TestWebSocketClientProtocolErrors(t *testing.T) {
 		{name: "unknown_marker", send: []websocketFrame{textFrame("M[]"), textFrame("X")}, wantStatus: 3102},
 		{name: "two_bodies", send: []websocketFrame{textFrame("M[]"), binaryFrame("B"), binaryFrame("B"), textFrame("S{}")}, wantCode: connect.CodeUnimplemented, wantStatus: 3102},
 		{name: "no_body", send: []websocketFrame{textFrame("M[]"), textFrame("S{}")}, wantCode: connect.CodeUnimplemented, wantStatus: websocket.StatusNormalClosure},
-		{
-			name:       "client_stream_two_bodies",
-			procedure:  pingv1connect.PingServiceSumProcedure,
-			send:       []websocketFrame{textFrame("M[]"), binaryFrame("B"), binaryFrame("B"), textFrame("S{}")},
-			wantCode:   connect.CodeUnimplemented,
-			wantStatus: 3102,
-		},
-		{
-			name:       "client_stream_no_body",
-			procedure:  pingv1connect.PingServiceSumProcedure,
-			send:       []websocketFrame{textFrame("M[]"), textFrame("S{}")},
-			wantCode:   connect.CodeUnimplemented,
-			wantStatus: websocket.StatusNormalClosure,
-		},
 		{name: "message_too_big", send: []websocketFrame{textFrame("M[]")}, closeWith: websocket.StatusMessageTooBig, wantCode: connect.CodeResourceExhausted},
 		{
 			name:      "invalid_payload_close",
@@ -780,13 +744,6 @@ func TestWebSocketClientProtocolErrors(t *testing.T) {
 			wantStatus: websocket.StatusNormalClosure,
 		},
 		{name: "undecodable_body", send: []websocketFrame{textFrame("M[]"), binaryFrame("B\xff")}, wantCode: connect.CodeInvalidArgument, wantStatus: 3102},
-		{
-			name:       "undecodable_body_server_stream",
-			procedure:  pingv1connect.PingServiceCountUpProcedure,
-			send:       []websocketFrame{textFrame("M[]"), binaryFrame("B\x08\x01"), binaryFrame("B\xff")},
-			wantCode:   connect.CodeInvalidArgument,
-			wantStatus: 3102,
-		},
 		{
 			name:       "undecodable_body_bidi",
 			procedure:  pingv1connect.PingServiceCumSumProcedure,
@@ -854,30 +811,10 @@ func TestWebSocketClientProtocolErrors(t *testing.T) {
 }
 
 // callWebSocketProcedure returns the first error from a call to procedure,
-// which defaults to Ping. A stream must return the same error again.
+// which defaults to Sum. A stream must return the same error again.
 func callWebSocketProcedure(t *testing.T, client pingv1connect.PingServiceClient, procedure string) error {
 	t.Helper()
 	switch procedure {
-	case pingv1connect.PingServiceCountUpProcedure:
-		stream, err := client.CountUp(t.Context(), &pingv1.CountUpRequest{Number: 2})
-		if err != nil {
-			return err
-		}
-		defer stream.Close()
-		for {
-			if _, err := stream.Receive(); err != nil {
-				_, again := stream.Receive()
-				assert.ErrorIs(t, again, err)
-				return err
-			}
-		}
-	case pingv1connect.PingServiceSumProcedure:
-		stream, err := client.Sum(t.Context())
-		if err != nil {
-			return err
-		}
-		_, err = stream.CloseAndReceive()
-		return err
 	case pingv1connect.PingServiceCumSumProcedure:
 		stream, err := client.CumSum(t.Context())
 		if err != nil {
@@ -895,9 +832,18 @@ func callWebSocketProcedure(t *testing.T, client pingv1connect.PingServiceClient
 			}
 		}
 	default:
-		_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+		_, err := callSum(t.Context(), client)
 		return err
 	}
+}
+
+// callSum calls Sum without request messages.
+func callSum(ctx context.Context, client pingv1connect.PingServiceClient) (*pingv1.SumResponse, error) {
+	stream, err := client.Sum(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return stream.CloseAndReceive()
 }
 
 func TestWebSocketClientSilentServer(t *testing.T) {
@@ -928,9 +874,9 @@ func TestWebSocketClientSilentServer(t *testing.T) {
 	t.Run("after_end_stream", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			client := newClient(t, silentServer(t, 3, textFrame("M[]"), binaryFrame("B"), textFrame("S{}")))
+			client := newClient(t, silentServer(t, 2, textFrame("M[]"), binaryFrame("B"), textFrame("S{}")))
 			start := time.Now()
-			_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+			_, err := callSum(t.Context(), client)
 			assert.Nil(t, err)
 			assert.True(t, time.Since(start) < time.Second)
 			// Outlast coder's 5s close handshake before the bubble ends.
@@ -938,18 +884,6 @@ func TestWebSocketClientSilentServer(t *testing.T) {
 		})
 	})
 	// A second B fails the call without waiting for S.
-	t.Run("unary_two_bodies", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			client := newClient(t, silentServer(t, 3, textFrame("M[]"), binaryFrame("B"), binaryFrame("B")))
-			start := time.Now()
-			_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
-			assert.Equal(t, connect.CodeOf(err), connect.CodeUnimplemented)
-			assert.True(t, time.Since(start) < time.Second)
-			// Outlast coder's 5s close handshake before the bubble ends.
-			time.Sleep(10 * time.Second)
-		})
-	})
 	t.Run("client_stream_two_bodies", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
@@ -1128,7 +1062,7 @@ func TestWebSocketClientHandshake(t *testing.T) {
 		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
 			&http.Client{Transport: httpServer.TransportHTTP1()}, httpServer.URL(), connecthttp.WithWebSocket(),
 		)))
-		_, err := client.Ping(ctx, &pingv1.PingRequest{})
+		_, err := callSum(ctx, client)
 		assert.Nil(t, err)
 		return <-handshakes
 	}
@@ -1211,7 +1145,7 @@ func TestWebSocketHTTPClientWrapper(t *testing.T) {
 			))
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			_, err := client.Ping(ctx, &pingv1.PingRequest{Number: 7})
+			_, err := callSum(ctx, client)
 			if test.wantCode == 0 {
 				assert.Nil(t, err)
 				return
@@ -1239,10 +1173,10 @@ func TestWebSocketClientDisconnect(t *testing.T) {
 			t.Parallel()
 			t.Run("handler_running", func(t *testing.T) {
 				t.Parallel()
-				pingServer := &websocketPingServer{sleeping: make(chan struct{}), sleepCause: make(chan error, 1)}
+				pingServer := &websocketPingServer{behavior: "sleep", sleeping: make(chan struct{}), sleepCause: make(chan error, 1)}
 				server := newWebSocketServer(t, pingServer)
-				conn := dialWebSocket(t, server, pingv1connect.PingServicePingProcedure, "connectrpc.1+json", nil)
-				assert.Nil(t, writeFrames(t.Context(), conn, textFrame("M[]"), textFrame(`B{"text":"sleep"}`), textFrame("C")))
+				conn := dialWebSocket(t, server, pingv1connect.PingServiceCumSumProcedure, "connectrpc.1+json", nil)
+				assert.Nil(t, writeFrames(t.Context(), conn, textFrame("M[]"), textFrame("C")))
 				<-pingServer.sleeping
 				_ = closeConn(conn)
 				err := receiveWithin(t, pingServer.sleepCause, "handler cancellation")
@@ -1456,7 +1390,7 @@ func TestWebSocketDeadlineWithTraffic(t *testing.T) {
 			start := time.Now()
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
-			stream, err := client.CountUp(ctx, &pingv1.CountUpRequest{Number: 1})
+			stream, err := client.CumSum(ctx)
 			assert.Nil(t, err)
 			for err == nil {
 				_, err = stream.Receive()
@@ -1505,7 +1439,7 @@ func TestWebSocketServerFragmentedReadLimit(t *testing.T) {
 	server := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithReadMaxBytes(64))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	conn := dialWebSocket(t, server, pingv1connect.PingServicePingProcedure, "connectrpc.1+json", nil)
+	conn := dialWebSocket(t, server, pingv1connect.PingServiceCumSumProcedure, "connectrpc.1+json", nil)
 	go func() {
 		if writeFrames(ctx, conn, textFrame("M[]")) != nil {
 			return
@@ -1659,7 +1593,7 @@ func TestWebSocketClientDialDropped(t *testing.T) {
 	client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
 		&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
 	)))
-	_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+	_, err := callSum(t.Context(), client)
 	assert.Equal(t, connect.CodeOf(err), connect.CodeUnavailable)
 	assert.False(t, errors.Is(err, io.EOF))
 }
@@ -1709,7 +1643,7 @@ func TestWebSocketClientDialError(t *testing.T) {
 			<-started
 			cancel()
 		}()
-		_, err := hangingClient.Ping(ctx, &pingv1.PingRequest{})
+		_, err := callSum(ctx, hangingClient)
 		assert.Equal(t, connect.CodeOf(err), connect.CodeCanceled)
 	})
 }
@@ -1762,7 +1696,7 @@ func TestWebSocketCompression(t *testing.T) {
 		t.Helper()
 		server := newWebSocketServer(t, &websocketPingServer{}, options...)
 		// coder offers permessage-deflate without parameters in this mode.
-		conn, response, err := websocket.Dial(t.Context(), server.URL()+pingv1connect.PingServicePingProcedure, &websocket.DialOptions{
+		conn, response, err := websocket.Dial(t.Context(), server.URL()+pingv1connect.PingServiceCumSumProcedure, &websocket.DialOptions{
 			HTTPClient:      &http.Client{Transport: server.TransportHTTP1()},
 			Subprotocols:    []string{"connectrpc.1+json"},
 			CompressionMode: websocket.CompressionContextTakeover,
@@ -1784,14 +1718,30 @@ func TestWebSocketCompression(t *testing.T) {
 	})
 	t.Run("round_trip", func(t *testing.T) {
 		t.Parallel()
-		server := newWebSocketServer(t, &websocketPingServer{})
+		// The messages carry their payload as unknown fields.
+		server := newWebSocketServer(t, &pluggablePingServer{
+			cumSum: func(_ context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+				request, err := stream.Receive()
+				if err != nil {
+					return err
+				}
+				response := &pingv1.CumSumResponse{}
+				response.ProtoReflect().SetUnknown(request.ProtoReflect().GetUnknown())
+				return stream.Send(response)
+			},
+		})
 		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
 			&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
 		)))
-		text := strings.Repeat("compressible ", 1024)
-		response, err := client.Ping(t.Context(), &pingv1.PingRequest{Text: text})
+		payload := protowire.AppendBytes(protowire.AppendTag(nil, 2, protowire.BytesType), bytes.Repeat([]byte("compressible "), 1024))
+		request := &pingv1.CumSumRequest{}
+		request.ProtoReflect().SetUnknown(payload)
+		stream, err := client.CumSum(t.Context())
 		assert.Nil(t, err)
-		assert.Equal(t, response.GetText(), text)
+		assert.Nil(t, stream.Send(request))
+		response, err := stream.Receive()
+		assert.Nil(t, err)
+		assert.Equal(t, []byte(response.ProtoReflect().GetUnknown()), payload)
 	})
 	t.Run("client_rejects_context_takeover", func(t *testing.T) {
 		t.Parallel()
@@ -1805,7 +1755,7 @@ func TestWebSocketCompression(t *testing.T) {
 		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
 			&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
 		)))
-		_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+		_, err := callSum(t.Context(), client)
 		assert.Equal(t, connect.CodeOf(err), connect.CodeInternal)
 		assert.True(t, strings.Contains(err.Error(), "no_context_takeover"), assert.Sprintf("error %q", err))
 	})
@@ -1847,13 +1797,13 @@ func TestWebSocketCompression(t *testing.T) {
 			&http.Client{Transport: server.TransportHTTP1()}, server.URL(),
 			connecthttp.WithWebSocket(), connecthttp.WithReadMaxBytes(64),
 		)))
-		_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+		_, err := callSum(t.Context(), client)
 		assert.Nil(t, err)
 	})
 	t.Run("server_bounds_compressed_bytes", func(t *testing.T) {
 		t.Parallel()
 		server := newWebSocketServer(t, &websocketPingServer{}, connecthttp.WithReadMaxBytes(64))
-		conn, reader := dialWebSocketRaw(t, server, pingv1connect.PingServicePingProcedure,
+		conn, reader := dialWebSocketRaw(t, server, pingv1connect.PingServiceCumSumProcedure,
 			noContextTakeover)
 		compressed := rawFrame(0x2, uint64(len(emptyBlocks)))
 		compressed[0] |= 0x40 // RSV1 marks a compressed message
@@ -1878,7 +1828,7 @@ func TestWebSocketCompression(t *testing.T) {
 			&http.Client{Transport: server.TransportHTTP1()}, server.URL(),
 			connecthttp.WithWebSocket(), connecthttp.WithReadMaxBytes(64),
 		)))
-		_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+		_, err := callSum(t.Context(), client)
 		assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
 	})
 }
@@ -1906,9 +1856,12 @@ func TestWebSocketClientMarshalError(t *testing.T) {
 	t.Parallel()
 	server := newWebSocketServer(t, &websocketPingServer{})
 	client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
-		&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
+		&http.Client{Transport: server.TransportHTTP1()}, server.URL(),
+		connecthttp.WithWebSocket(), connecthttp.WithCodecs(failCodec{}),
 	)))
-	_, err := client.Ping(t.Context(), &pingv1.PingRequest{Text: "\xff"})
+	stream, err := client.Sum(t.Context())
+	assert.Nil(t, err)
+	err = stream.Send(&pingv1.SumRequest{})
 	assert.Equal(t, connect.CodeOf(err), connect.CodeInternal)
 	assert.True(t, strings.Contains(err.Error(), "marshal message"), assert.Sprintf("error %q", err))
 }
@@ -1945,7 +1898,7 @@ func TestWebSocketClientInvalidMetadata(t *testing.T) {
 			t.Parallel()
 			ctx, info := connect.NewClientContext(t.Context())
 			info.RequestHeader().Set(test.key, test.value)
-			_, err := client.Ping(ctx, &pingv1.PingRequest{})
+			_, err := callSum(ctx, client)
 			assert.Equal(t, connect.CodeOf(err), connect.CodeInternal)
 		})
 	}
@@ -2024,32 +1977,41 @@ func TestWebSocketClientTrailerReplaces(t *testing.T) {
 	), prefill))
 	ctx, info := connect.NewClientContext(t.Context())
 	info.RequestHeader().Set("X-Test", "fresh")
-	_, err := client.Ping(ctx, &pingv1.PingRequest{})
+	stream, err := client.CumSum(ctx)
 	assert.Nil(t, err)
+	assert.Nil(t, stream.CloseSend())
+	_, err = stream.Receive()
+	assert.ErrorIs(t, err, io.EOF)
 	assert.Equal(t, info.ResponseTrailer().Values("X-Test"), []string{"fresh"})
 }
 
 // websocketPingServer adds to pingServer the server call-info check, a
-// handler that sleeps until canceled, invalid or reserved response metadata,
-// and a Sum receive-error hook.
+// CumSum behavior, and a Sum receive-error hook.
 type websocketPingServer struct {
 	pingServer
 
+	// behavior sleeps until canceled after the client's last message, or sets
+	// invalid or reserved response metadata.
+	behavior   string
 	sleeping   chan struct{}
 	sleepCause chan error
 	receiveErr chan error
 }
 
-func (p *websocketPingServer) Ping(ctx context.Context, request *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+func (p *websocketPingServer) CumSum(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
 	info, _ := connect.CallInfoForServerContext(ctx)
-	if info.Protocol != "connect-websocket" || info.Spec.Procedure != pingv1connect.PingServicePingProcedure {
-		return nil, connect.Errorf(connect.CodeInternal, "unexpected call info %q %q", info.Protocol, info.Spec.Procedure)
+	if info.Protocol != "connect-websocket" || info.Spec.Procedure != pingv1connect.PingServiceCumSumProcedure {
+		return connect.Errorf(connect.CodeInternal, "unexpected call info %q %q", info.Protocol, info.Spec.Procedure)
 	}
 	if serverInfo, ok := connecthttp.ServerInfoForContext(ctx); !ok || serverInfo.HTTPMethod() != http.MethodGet {
-		return nil, connect.NewError(connect.CodeInternal, "missing server info")
+		return connect.NewError(connect.CodeInternal, "missing server info")
 	}
-	switch request.GetText() {
+	switch p.behavior {
 	case "sleep":
+		var err error
+		for err == nil {
+			_, err = stream.Receive()
+		}
 		if p.sleeping != nil {
 			close(p.sleeping)
 		}
@@ -2057,7 +2019,7 @@ func (p *websocketPingServer) Ping(ctx context.Context, request *pingv1.PingRequ
 		if p.sleepCause != nil {
 			p.sleepCause <- context.Cause(ctx)
 		}
-		return nil, ctx.Err()
+		return ctx.Err()
 	case "connect-header":
 		info.ResponseHeader().Set("X-Ok", "1")
 		info.ResponseHeader().Set("Connect-Custom", "1")
@@ -2079,7 +2041,7 @@ func (p *websocketPingServer) Ping(ctx context.Context, request *pingv1.PingRequ
 		info.ResponseHeader().Set("X-Test", value)
 		info.ResponseTrailer().Set("X-Test", value)
 	}
-	return &pingv1.PingResponse{Number: request.GetNumber(), Text: request.GetText()}, nil
+	return handleCumSum(ctx, stream, false)
 }
 
 func (p *websocketPingServer) Sum(_ context.Context, stream pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {

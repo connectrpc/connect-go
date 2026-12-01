@@ -47,6 +47,8 @@ type HTTPClient interface {
 type ClientInfo struct {
 	request  atomic.Pointer[http.Request]
 	response atomic.Pointer[http.Response]
+
+	websocketBody *websocketCountingBody // counts a WebSocket call's reads
 }
 
 // ClientInfoForContext returns the [*ClientInfo] carried on the client-side
@@ -423,7 +425,7 @@ func (t *transport) newClientState(spec connect.Spec) *clientState {
 	if t.baseURLErr != nil {
 		return &clientState{err: connect.Errorf(connect.CodeUnavailable, "invalid base URL: %v", t.baseURLErr)}
 	}
-	if opts.protocol == protocolNameWebSocket {
+	if opts.protocol == protocolNameWebSocket && spec.StreamType&connect.StreamTypeClient != 0 {
 		procedureURL := *t.baseURLPtr
 		procedureURL.Path = joinURLPath(t.baseURLPtr.Path, spec.Procedure)
 		config := newWebSocketClientConfig(t.httpClient, procedureURL, opts.codecs[codecIndex], opts)

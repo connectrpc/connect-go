@@ -41,10 +41,6 @@ type websocketClientConfig struct {
 	compressMinSize int
 }
 
-// websocketCounterKey carries a dial's byte counter to
-// websocketRecordingTransport, which sees the 101 response body.
-type websocketCounterKey struct{}
-
 func newWebSocketClientConfig(
 	httpClient HTTPClient,
 	procedureURL url.URL,
@@ -90,19 +86,19 @@ type websocketClientStream struct {
 	cancel         context.CancelFunc
 	config         *websocketClientConfig
 	info           *connect.CallInfo
-	singleRequest  bool
 	singleResponse bool
 
 	dialOnce     sync.Once
 	conn         *websocket.Conn
-	counter      *websocketByteCounter
 	dialErr      error
 	stopWatching func() bool
 
-	sent           bool
 	sendClosed     bool
 	receivedHeader bool
 	receiveErr     error
+
+	counter websocketByteCounter
+	body    websocketCountingBody
 }
 
 func newWebSocketClientStream(
@@ -119,15 +115,16 @@ func newWebSocketClientStream(
 	info.ResponseEncoding = connect.CompressionNameIdentity
 	ctx, cancel := context.WithCancel(ctx)
 	ioCtx, _ := websocketGraceContext(ctx)
-	return &websocketClientStream{
+	stream := &websocketClientStream{
 		ctx:            ctx,
 		ioCtx:          ioCtx,
 		cancel:         cancel,
 		config:         config,
 		info:           info,
-		singleRequest:  spec.StreamType&connect.StreamTypeClient == 0,
 		singleResponse: spec.StreamType&connect.StreamTypeServer == 0,
 	}
+	stream.counter.setReadLimit(-1)
+	return stream
 }
 
 func (s *websocketClientStream) SendHeaders() error {
@@ -137,9 +134,6 @@ func (s *websocketClientStream) SendHeaders() error {
 
 // Send returns io.EOF once the connection is closing. Receive reports why.
 func (s *websocketClientStream) Send(msg any) error {
-	if s.singleRequest && s.sent {
-		return errors.New("connecthttp: unary stream sent more than once")
-	}
 	if s.sendClosed || s.ctx.Err() != nil {
 		return io.EOF
 	}
@@ -152,12 +146,8 @@ func (s *websocketClientStream) Send(msg any) error {
 	if err != nil {
 		return err
 	}
-	s.sent = true
 	if err := conn.Write(s.ioCtx, websocketBodyType(s.config.codec.Name()), body.Bytes()); err != nil {
 		return io.EOF
-	}
-	if s.singleRequest {
-		_ = s.CloseSend()
 	}
 	return nil
 }
@@ -238,20 +228,16 @@ func (s *websocketClientStream) handshake() (*websocket.Conn, error) {
 		}
 	}
 	subprotocol := websocketSubprotocolPrefix + s.config.codec.Name()
-	counter := newWebSocketByteCounter()
-	conn, response, err := websocket.Dial(context.WithValue(s.ctx, websocketCounterKey{}, counter), requestURL.String(), &websocket.DialOptions{
+	if clientInfo, ok := s.info.TransportInfo.(*ClientInfo); ok {
+		s.body.counter = &s.counter
+		clientInfo.websocketBody = &s.body
+	}
+	conn, response, err := websocket.Dial(s.ctx, requestURL.String(), &websocket.DialOptions{
 		HTTPClient:           s.config.httpClient,
 		HTTPHeader:           handshakeHeader,
 		Subprotocols:         []string{subprotocol},
 		CompressionMode:      s.config.compression,
 		CompressionThreshold: s.config.compressMinSize,
-		OnPingReceived: func(_ context.Context, payload []byte) bool {
-			counter.uncount(len(payload), false)
-			return true
-		},
-		OnPongReceived: func(_ context.Context, payload []byte) {
-			counter.uncount(len(payload), false)
-		},
 	})
 	if response != nil && response.Body != nil {
 		defer response.Body.Close()
@@ -272,10 +258,9 @@ func (s *websocketClientStream) handshake() (*websocket.Conn, error) {
 			go func() { _ = conn.Close(websocketStatusClientError, "permessage-deflate requires no_context_takeover") }()
 			return nil, connect.NewError(connect.CodeInternal, "server negotiated permessage-deflate without no_context_takeover in both directions")
 		}
-		s.counter = counter
+		s.counter.setReadLimit(s.config.readLimit)
 	}
 	conn.SetReadLimit(s.config.readLimit)
-	s.counter.setReadLimit(s.config.readLimit)
 	// Close may block on a stalled server, so it runs off the caller's path.
 	s.stopWatching = context.AfterFunc(s.ctx, func() {
 		_ = conn.Close(websocket.StatusNormalClosure, "")
@@ -330,7 +315,7 @@ func (s *websocketClientStream) receive(msg any) error {
 	defer bufferpool.Put(buffer)
 	for {
 		buffer.Reset()
-		messageType, err := websocketReadMessage(s.ioCtx, conn, s.counter, buffer)
+		messageType, err := websocketReadMessage(s.ioCtx, conn, &s.counter, buffer)
 		if err != nil {
 			return s.readError(err)
 		}
@@ -439,9 +424,9 @@ func (t *websocketRecordingTransport) RoundTrip(request *http.Request) (*http.Re
 	if info != nil && response != nil {
 		info.response.Store(response)
 	}
-	counter, _ := request.Context().Value(websocketCounterKey{}).(*websocketByteCounter)
-	if body, ok := websocketBody(response); ok && counter != nil {
-		response.Body = &websocketCountingBody{ReadWriteCloser: body, counter: counter}
+	if body, ok := websocketBody(response); ok && info != nil && info.websocketBody != nil {
+		info.websocketBody.ReadWriteCloser = body
+		response.Body = info.websocketBody
 	}
 	return response, err
 }

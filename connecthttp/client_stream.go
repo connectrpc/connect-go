@@ -25,7 +25,7 @@ import (
 // implementation used to build a client.
 func selectClientProtocol(name string) (protocol, error) {
 	switch name {
-	case "", connect.ProtocolNameConnect:
+	case "", connect.ProtocolNameConnect, protocolNameWebSocket:
 		return &protocolConnect{}, nil
 	case connect.ProtocolNameGRPC:
 		return &protocolGRPC{web: false}, nil

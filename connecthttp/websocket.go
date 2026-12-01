@@ -120,9 +120,12 @@ var (
 
 // WithWebSocket enables Connect over WebSocket.
 //
-// With [Mount], procedures accept WebSocket upgrades as well as the HTTP
-// protocols. With [NewTransport], clients call over WebSocket instead of the
-// HTTP protocols. Use [WithConditionalOptions] to enable it for some
+// WebSocket carries client streaming and bidi streaming RPCs. With [Mount],
+// procedures accept WebSocket upgrades as well as the HTTP protocols. Unary
+// and server streaming procedures fail WebSocket RPCs with
+// [connect.CodeUnimplemented]. With [NewTransport], clients call client
+// streaming and bidi streaming RPCs over WebSocket and the rest with the
+// Connect protocol. Use [WithConditionalOptions] to enable it for some
 // procedures.
 //
 // Request metadata travels in the first WebSocket message. A server accepts
@@ -216,14 +219,18 @@ func (o websocketAllowedOriginsOption) apply(opts *options) {
 // websocketReadMessage reads a whole message into dst. It reuses dst where
 // conn.Read allocates a new slice per message.
 func websocketReadMessage(ctx context.Context, conn *websocket.Conn, counter *websocketByteCounter, dst *bytes.Buffer) (websocket.MessageType, error) {
-	counter.reset()
 	messageType, reader, err := conn.Reader(ctx)
 	if err != nil {
 		return 0, err
 	}
+	// Control frames before the message don't count. coder reads them inside
+	// Reader. After a failed read, the counter keeps failing reads, which
+	// stops coder's Close from draining the rest of the message.
+	counter.start()
 	if _, err := dst.ReadFrom(reader); err != nil {
 		return 0, err
 	}
+	counter.stop()
 	return messageType, nil
 }
 
@@ -468,12 +475,12 @@ func websocketCompressionMode(opts *options) websocket.CompressionMode {
 func websocketNegotiatedDeflate(header http.Header) (negotiated, noContextTakeover bool) {
 	for _, value := range header.Values("Sec-WebSocket-Extensions") {
 		for extension := range strings.SplitSeq(value, ",") {
-			params := strings.Split(extension, ";")
-			if strings.TrimSpace(params[0]) != "permessage-deflate" {
+			name, params, _ := strings.Cut(extension, ";")
+			if strings.TrimSpace(name) != "permessage-deflate" {
 				continue
 			}
 			var client, server bool
-			for _, param := range params[1:] {
+			for param := range strings.SplitSeq(params, ";") {
 				switch strings.TrimSpace(param) {
 				case "client_no_context_takeover":
 					client = true
@@ -491,27 +498,22 @@ func websocketNegotiatedDeflate(header http.Header) (negotiated, noContextTakeov
 // requires a bound on the compressed bytes too. The margin covers frame
 // headers, deflate overhead and bytes buffered ahead of the message.
 type websocketByteCounter struct {
-	read  atomic.Int64
-	limit atomic.Int64
+	read    atomic.Int64
+	limit   atomic.Int64
+	reading atomic.Bool
 }
 
-func newWebSocketByteCounter() *websocketByteCounter {
-	counter := &websocketByteCounter{}
-	counter.limit.Store(math.MaxInt64)
-	return counter
+func (c *websocketByteCounter) start() {
+	c.read.Store(0)
+	c.reading.Store(true)
 }
 
-func (c *websocketByteCounter) reset() {
-	if c != nil {
-		c.read.Store(0)
-	}
+func (c *websocketByteCounter) stop() {
+	c.reading.Store(false)
 }
 
 // setReadLimit follows a coder read limit, where -1 means no limit.
 func (c *websocketByteCounter) setReadLimit(readLimit int64) {
-	if c == nil {
-		return
-	}
 	if readLimit < 0 {
 		c.limit.Store(math.MaxInt64)
 		return
@@ -520,7 +522,7 @@ func (c *websocketByteCounter) setReadLimit(readLimit int64) {
 }
 
 func (c *websocketByteCounter) count(n int) error {
-	if c == nil {
+	if !c.reading.Load() {
 		return nil
 	}
 	read := c.read.Add(int64(n))
@@ -528,19 +530,6 @@ func (c *websocketByteCounter) count(n int) error {
 		return fmt.Errorf("%w of %d bytes", errWebSocketCompressedTooBig, limit)
 	}
 	return nil
-}
-
-// Control frames are at most 125 bytes, so the header is 2 bytes, plus a 4
-// byte mask key from a client.
-func (c *websocketByteCounter) uncount(payloadSize int, masked bool) {
-	if c == nil {
-		return
-	}
-	size := 2 + payloadSize
-	if masked {
-		size += 4
-	}
-	c.read.Add(-int64(size))
 }
 
 type websocketCountingConn struct {
