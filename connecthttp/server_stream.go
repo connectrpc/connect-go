@@ -23,52 +23,40 @@ import (
 	"connectrpc.com/connect/v2"
 )
 
-// handlerStream adapts a [streamingHandlerConn] to [connect.ServerStream]. It
-// flushes the response metadata from [connect.CallInfo] onto the wire conn
-// before the first Send (the conn writes headers on first write) and owns the
-// trailing io.EOF for unary receives.
-type handlerStream struct {
-	conn          streamingHandlerConn
-	info          *connect.CallInfo
-	unary         bool
-	singleRequest bool
+// serverStream implements [connect.ServerStream] for one HTTP request. It
+// copies the response headers from [connect.CallInfo] before the first write,
+// owns the trailing io.EOF for single-request receives, and leaves framing to
+// its [handlerConn]. It holds the call's metadata and the marshalers' sender
+// by value to save allocations.
+type serverStream struct {
+	conn           handlerConn
+	request        *http.Request
+	responseWriter http.ResponseWriter
+	info           connect.CallInfo
+	serverInfo     ServerInfo
+	sender         writeSender
+	unary          bool
+	singleRequest  bool
 
-	headerFlushed  bool
-	trailerFlushed bool
-	rxEnd          bool
+	headerFlushed bool
+	rxEnd         bool
 }
 
-func (s *handlerStream) flushHeader() {
-	if s.headerFlushed {
-		return
-	}
-	s.headerFlushed = true
-	toHTTPHeader(s.conn.ResponseHeader(), s.info.ResponseHeader())
-}
-
-func (s *handlerStream) flushTrailer() {
-	if s.trailerFlushed {
-		return
-	}
-	s.trailerFlushed = true
-	toHTTPHeader(s.conn.ResponseTrailer(), s.info.ResponseTrailer())
-}
-
-func (s *handlerStream) Receive(dst any) error {
+func (s *serverStream) Receive(dst any) error {
 	if !s.singleRequest {
-		return s.conn.Receive(dst)
+		return s.receive(dst)
 	}
 	if s.rxEnd {
 		return io.EOF
 	}
 	s.rxEnd = true
-	if err := s.conn.Receive(dst); err != nil {
+	if err := s.receive(dst); err != nil {
 		if errors.Is(err, io.EOF) {
 			return connect.Errorf(connect.CodeUnimplemented, "unary request has zero messages")
 		}
 		return err
 	}
-	if err := s.conn.Receive(dst); err == nil {
+	if err := s.receive(dst); err == nil {
 		return connect.Errorf(connect.CodeUnimplemented, "unary request has multiple messages")
 	} else if !errors.Is(err, io.EOF) {
 		return err
@@ -76,7 +64,7 @@ func (s *handlerStream) Receive(dst any) error {
 	return nil
 }
 
-func (s *handlerStream) SendHeaders() error {
+func (s *serverStream) SendHeaders() error {
 	// Unary responses defer headers to Send or handler return. The Connect
 	// unary protocol encodes errors in the HTTP status, so flushing now would
 	// commit a 200 and hide a later handler error.
@@ -84,58 +72,49 @@ func (s *handlerStream) SendHeaders() error {
 		return nil
 	}
 	s.flushHeader()
-	return s.conn.Send(nil)
+	return wrapIfUncoded(s.conn.Send(s, nil))
 }
 
-func (s *handlerStream) Send(msg any) error {
+func (s *serverStream) Send(msg any) error {
 	s.flushHeader()
-	if s.unary {
-		s.flushTrailer()
-	}
-	return s.conn.Send(msg)
+	return wrapIfUncoded(s.conn.Send(s, msg))
 }
 
-// newServerHandlerConfig builds a v1 handlerConfig for spec from the resolved
-// server options, adapting the v2 codec/compressors to the in-package types.
-func newServerHandlerConfig(spec connect.Spec, opts *options) *handlerConfig {
-	return &handlerConfig{
-		Compressors:                  opts.compressors,
-		Codecs:                       opts.codecs,
-		CompressMinBytes:             opts.compressMinBytes,
-		Procedure:                    spec.Procedure,
-		Schema:                       spec.Schema,
-		RequireConnectProtocolHeader: opts.requireConnectProtocolHeader,
-		IdempotencyLevel:             spec.IdempotencyLevel,
-		ReadMaxBytes:                 opts.readMaxBytes,
-		SendMaxBytes:                 opts.sendMaxBytes,
-		StreamType:                   spec.StreamType,
-	}
+// close ends the response with the handler's err, scrubbed for the wire, and
+// closes the request body.
+func (s *serverStream) close(ctx context.Context, err error) {
+	s.flushHeader()
+	s.conn.Close(s, scrubHandlerError(ctx, err))
+	// We don't want to copy unread portions of the body to /dev/null here: if
+	// the client hasn't closed the request body, we'll block until the server
+	// timeout kicks in. This could happen because the client is malicious, but
+	// a well-intentioned client may just not expect the server to be returning
+	// an error for a streaming RPC. Better to accept that we can't always reuse
+	// TCP connections.
+	_ = s.request.Body.Close()
 }
 
-// newProcedureHandler returns an [http.Handler] for a single procedure that
-// negotiates the wire protocol (reusing the v1 [Handler.ServeHTTP] skeleton)
-// and dispatches through [connect.Server.Call].
-func newProcedureHandler(server *connect.Server, spec connect.Spec, opts *options) http.Handler {
-	handlerCfg := newServerHandlerConfig(spec, opts.forSpec(spec))
-	protocolHandlers := handlerCfg.newProtocolHandlers()
-	unary := spec.StreamType == connect.StreamTypeUnary
-	singleRequest := unary || spec.StreamType == connect.StreamTypeServer
-	implementation := func(ctx context.Context, conn streamingHandlerConn, info *connect.CallInfo) error {
-		info.Spec = spec
-		info.PeerAddr = conn.Peer().Addr
-		info.Protocol = conn.Peer().Protocol
-		fromHTTPHeader(info.RequestHeader(), conn.RequestHeader())
-		stream := &handlerStream{conn: conn, info: info, unary: unary, singleRequest: singleRequest}
-		err := server.Call(ctx, spec.Procedure, info, stream)
-		stream.flushHeader()
-		stream.flushTrailer()
-		return err
+func (s *serverStream) flushHeader() {
+	if s.headerFlushed {
+		return
 	}
-	return &handler{
-		spec:             handlerCfg.newSpec(),
-		implementation:   implementation,
-		protocolHandlers: mappedMethodHandlers(protocolHandlers),
-		allowMethod:      sortedAllowMethodValue(protocolHandlers),
-		acceptPost:       sortedAcceptPostValue(protocolHandlers),
-	}
+	s.headerFlushed = true
+	toHTTPHeader(s.responseWriter.Header(), s.info.ResponseHeader())
+}
+
+func (s *serverStream) receive(dst any) error {
+	return wrapIfUncoded(s.conn.Receive(dst))
+}
+
+// handlerConn is a protocol's framing for a [serverStream]. It reads
+// messages and writes messages, errors, and trailers.
+type handlerConn interface {
+	// Receive reads the next request message. When the client has finished
+	// sending, it returns [io.EOF] or an error wrapping it.
+	Receive(dst any) error
+	// Send writes msg, or flushes the response headers if msg is nil.
+	Send(stream *serverStream, msg any) error
+	// Close ends the response with err, which is already scrubbed, and the
+	// stream's trailers.
+	Close(stream *serverStream, err error)
 }

@@ -78,34 +78,10 @@ var (
 	//
 	//nolint:gochecknoglobals
 	defaultGrpcUserAgent = fmt.Sprintf("grpc-go-connect/%s (%s)", connect.Version, runtime.Version())
-	//nolint:gochecknoglobals
-	grpcAllowedMethods = map[string]struct{}{
-		http.MethodPost: {},
-	}
 )
 
 type protocolGRPC struct {
 	web bool
-}
-
-// NewHandler implements protocol, so it must return an interface.
-func (g *protocolGRPC) NewHandler(params *protocolHandlerParams) protocolHandler {
-	bare, prefix := grpcContentTypeDefault, grpcContentTypePrefix
-	if g.web {
-		bare, prefix = grpcWebContentTypeDefault, grpcWebContentTypePrefix
-	}
-	contentTypes := make(map[string]struct{})
-	for _, name := range params.Codecs.Names() {
-		addContentTypes(contentTypes, prefix, name)
-	}
-	if params.Codecs.Get(connect.CodecNameProto) != nil {
-		contentTypes[bare] = struct{}{}
-	}
-	return &grpcHandler{
-		protocolHandlerParams: *params,
-		web:                   g.web,
-		accept:                contentTypes,
-	}
 }
 
 // NewClient implements protocol, so it must return an interface.
@@ -114,127 +90,6 @@ func (g *protocolGRPC) NewClient(params *protocolClientParams) (protocolClient, 
 		protocolClientParams: *params,
 		web:                  g.web,
 	}, nil
-}
-
-type grpcHandler struct {
-	protocolHandlerParams
-
-	web    bool
-	accept map[string]struct{}
-}
-
-func (g *grpcHandler) Methods() map[string]struct{} {
-	return grpcAllowedMethods
-}
-
-func (g *grpcHandler) ContentTypes() map[string]struct{} {
-	return g.accept
-}
-
-func (*grpcHandler) SetTimeout(request *http.Request) (context.Context, context.CancelFunc, error) {
-	timeout, err := grpcParseTimeout(getHeaderCanonical(request.Header, grpcHeaderTimeout))
-	if err != nil && !errors.Is(err, errNoTimeout) {
-		// Errors here indicate that the client sent an invalid timeout header, so
-		// the error text is safe to send back.
-		return nil, nil, connect.NewError(connect.CodeInvalidArgument, err.Error()).WithCause(err)
-	} else if err != nil {
-		// err wraps errNoTimeout, nothing to do.
-		return request.Context(), nil, nil //nolint:nilerr
-	}
-	ctx, cancel := context.WithTimeout(request.Context(), timeout)
-	return ctx, cancel, nil
-}
-
-func (g *grpcHandler) CanHandlePayload(_ *http.Request, contentType string) bool {
-	_, ok := g.accept[contentType]
-	return ok
-}
-
-func (g *grpcHandler) NewConn(
-	responseWriter http.ResponseWriter,
-	request *http.Request,
-	info *connect.CallInfo,
-) (handlerConnCloser, bool) {
-	ctx := request.Context()
-	// We need to parse metadata before entering the interceptor stack; we'll
-	// send the error to the client later on.
-	requestCompression, responseCompression, failed := negotiateCompression(
-		g.CompressionPools,
-		getHeaderCanonical(request.Header, grpcHeaderCompression),
-		getHeaderCanonical(request.Header, grpcHeaderAcceptCompression),
-	)
-	if failed == nil {
-		failed = checkServerStreamsCanFlush(g.spec, responseWriter)
-	}
-
-	// Write any remaining headers here:
-	// (1) any writes to the stream will implicitly send the headers, so we
-	// should get all of gRPC's required response headers ready.
-	// (2) interceptors should be able to see these headers.
-	//
-	// Since we know that these header keys are already in canonical form, we can
-	// skip the normalization in Header.Set.
-	header := responseWriter.Header()
-	header[headerContentType] = []string{getHeaderCanonical(request.Header, headerContentType)}
-	header[grpcHeaderAcceptCompression] = []string{g.CompressionPools.CommaSeparatedNames()}
-	if responseCompression != connect.CompressionNameIdentity {
-		header[grpcHeaderCompression] = []string{responseCompression}
-	}
-
-	codecName := grpcCodecForContentType(g.web, getHeaderCanonical(request.Header, headerContentType))
-	codec := g.Codecs.Get(codecName) // handler.go guarantees this is not nil
-	protocolName := connect.ProtocolNameGRPC
-	if g.web {
-		protocolName = connect.ProtocolNameGRPCWeb
-	}
-	var sendStats, receiveStats *connect.MessageStats
-	if info != nil {
-		info.Codec = codecName
-		info.RequestEncoding = requestCompression
-		info.ResponseEncoding = responseCompression
-		sendStats, receiveStats = &info.SendStats, &info.ReceiveStats
-	}
-	conn := wrapHandlerConnWithCodedErrors(ctx, &grpcHandlerConn{
-		spec: g.spec,
-		peer: peer{
-			Addr:     request.RemoteAddr,
-			Protocol: protocolName,
-		},
-		web:      g.web,
-		protobuf: g.Codecs.Protobuf(), // for errors
-		marshaler: grpcMarshaler{
-			envelopeWriter: envelopeWriter{
-				ctx:              ctx,
-				sender:           writeSender{writer: responseWriter},
-				compressionPool:  g.CompressionPools.Get(responseCompression),
-				codec:            codec,
-				compressMinBytes: g.CompressMinBytes,
-				sendMaxBytes:     g.SendMaxBytes,
-				stats:            sendStats,
-			},
-		},
-		responseWriter:  responseWriter,
-		responseHeader:  make(http.Header),
-		responseTrailer: make(http.Header),
-		request:         request,
-		unmarshaler: grpcUnmarshaler{
-			envelopeReader: envelopeReader{
-				ctx:             ctx,
-				reader:          serverRequestBody{request},
-				codec:           codec,
-				compressionPool: g.CompressionPools.Get(requestCompression),
-				readMaxBytes:    g.ReadMaxBytes,
-				stats:           receiveStats,
-			},
-			web: g.web,
-		},
-	})
-	if failed != nil {
-		// Negotiation failed, so we can't establish a stream.
-		_ = conn.Close(failed)
-		return nil, false
-	}
-	return conn, true
 }
 
 type grpcClient struct {
@@ -474,25 +329,11 @@ func (cc *grpcClientConn) readTrailers() http.Header {
 }
 
 type grpcHandlerConn struct {
-	spec            connect.Spec
-	peer            peer
-	web             bool
-	protobuf        connect.Codec // for errors
-	marshaler       grpcMarshaler
-	responseWriter  http.ResponseWriter
-	responseHeader  http.Header
-	responseTrailer http.Header
-	wroteToBody     bool
-	request         *http.Request
-	unmarshaler     grpcUnmarshaler
-}
-
-func (hc *grpcHandlerConn) Spec() connect.Spec {
-	return hc.spec
-}
-
-func (hc *grpcHandlerConn) Peer() peer {
-	return hc.peer
+	web         bool
+	protobuf    connect.Codec // for errors
+	marshaler   grpcMarshaler
+	wroteToBody bool
+	unmarshaler grpcUnmarshaler
 }
 
 func (hc *grpcHandlerConn) Receive(msg any) error {
@@ -502,67 +343,39 @@ func (hc *grpcHandlerConn) Receive(msg any) error {
 	return nil // must be a literal nil: nil *connect.Error is a non-nil error
 }
 
-func (hc *grpcHandlerConn) RequestHeader() http.Header {
-	return hc.request.Header
-}
-
-func (hc *grpcHandlerConn) Send(msg any) error {
-	defer flushResponseWriter(hc.responseWriter)
-	if !hc.wroteToBody {
-		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
-		hc.wroteToBody = true
-	}
+func (hc *grpcHandlerConn) Send(stream *serverStream, msg any) error {
+	defer flushResponseWriter(stream.responseWriter)
+	hc.wroteToBody = true
 	if err := hc.marshaler.Marshal(msg); err != nil {
 		return err
 	}
 	return nil // must be a literal nil: nil *connect.Error is a non-nil error
 }
 
-func (hc *grpcHandlerConn) ResponseHeader() http.Header {
-	return hc.responseHeader
-}
-
-func (hc *grpcHandlerConn) ResponseTrailer() http.Header {
-	return hc.responseTrailer
-}
-
-func (hc *grpcHandlerConn) Close(err error) (retErr error) {
-	defer func() {
-		// We don't want to copy unread portions of the body to /dev/null here: if
-		// the client hasn't closed the request body, we'll block until the server
-		// timeout kicks in. This could happen because the client is malicious, but
-		// a well-intentioned client may just not expect the server to be returning
-		// an error for a streaming RPC. Better to accept that we can't always reuse
-		// TCP connections.
-		closeErr := hc.request.Body.Close()
-		if retErr == nil {
-			retErr = closeErr
-		}
-	}()
-	defer flushResponseWriter(hc.responseWriter)
-	// If we haven't written the headers yet, do so.
-	if !hc.wroteToBody {
-		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
-	}
+func (hc *grpcHandlerConn) Close(stream *serverStream, err error) {
+	defer flushResponseWriter(stream.responseWriter)
 	// gRPC always sends the error's code, message, details, and metadata as
 	// trailing metadata. The Connect protocol doesn't do this, so we don't want
 	// to mutate the trailers map that the user sees.
-	header := hc.responseWriter.Header()
-	if hc.web && !hc.wroteToBody && len(hc.responseHeader) == 0 {
+	header := stream.responseWriter.Header()
+	trailer := stream.info.ResponseTrailer()
+	if hc.web && !hc.wroteToBody && !hasCustomHeader(stream.info.ResponseHeader()) {
 		// We're using gRPC-Web, we haven't yet written to the body, and there are no
 		// custom headers. That means we can send a "trailers-only" response and send
 		// trailing metadata as HTTP headers (instead of as trailers).
-		mergeHeaders(header, hc.responseTrailer)
+		for key, values := range userHeaders(trailer) {
+			if len(values) > 0 {
+				header[key] = append(header[key], values...)
+			}
+		}
 		grpcErrorToTrailer(hc.marshaler.ctx, header, hc.protobuf, err)
-		return nil
+		return
 	}
 	if hc.web {
 		// We're using gRPC-Web and we've already sent the headers, so we write
 		// trailing metadata to the HTTP body.
-		if err := hc.marshaler.MarshalWebTrailers(hc.responseTrailer, hc.protobuf, err); err != nil {
-			return err
-		}
-		return nil // must be a literal nil: nil *connect.Error is a non-nil error
+		_ = hc.marshaler.MarshalWebTrailers(trailer, hc.protobuf, err)
+		return
 	}
 	// We're using standard gRPC. Even if we haven't written to the body and
 	// we're sending a "trailers-only" response, we must send trailing metadata
@@ -577,7 +390,7 @@ func (hc *grpcHandlerConn) Close(err error) (retErr error) {
 	// Note that this is _very_ finicky and difficult to test with net/http,
 	// since correctness depends on low-level framing details. Breaking this
 	// logic breaks Envoy's gRPC-Web translation.
-	for key, values := range hc.responseTrailer {
+	for key, values := range userHeaders(trailer) {
 		if len(values) == 0 {
 			continue
 		}
@@ -598,24 +411,24 @@ func (hc *grpcHandlerConn) Close(err error) (retErr error) {
 	if details != "" {
 		header[http.TrailerPrefix+grpcHeaderDetails] = []string{details}
 	}
-	return nil
 }
 
 type grpcMarshaler struct {
 	envelopeWriter
 }
 
-// MarshalWebTrailers writes the gRPC-Web trailers frame for err and trailer.
-func (m *grpcMarshaler) MarshalWebTrailers(trailer http.Header, protobuf connect.Codec, err error) *connect.Error {
+// MarshalWebTrailers writes the gRPC-Web trailers frame for err and the
+// non-protocol keys of trailer.
+func (m *grpcMarshaler) MarshalWebTrailers(trailer *connect.Header, protobuf connect.Codec, err error) *connect.Error {
 	status, message, details := grpcStatusForError(m.ctx, protobuf, err)
 	raw := bufferpool.Get()
 	defer bufferpool.Put(raw)
 	padEnvelope(raw)
 	grpcWriteWebStatus(raw, status, message, details)
-	if len(trailer) > 0 {
+	if hasCustomHeader(trailer) {
 		// gRPC-Web trailer keys are lowercase. Header.Write sanitizes the rest.
-		lower := make(http.Header, len(trailer))
-		for key, values := range trailer {
+		lower := make(http.Header, trailer.Len())
+		for key, values := range userHeaders(trailer) {
 			lower[strings.ToLower(key)] = values
 		}
 		if err := lower.Write(raw); err != nil {
@@ -679,6 +492,92 @@ func (u *grpcUnmarshaler) Unmarshal(message any) *connect.Error {
 
 func (u *grpcUnmarshaler) WebTrailer() http.Header {
 	return u.webTrailer
+}
+
+func grpcSetTimeout(request *http.Request) (context.Context, context.CancelFunc, error) {
+	timeout, err := grpcParseTimeout(getHeaderCanonical(request.Header, grpcHeaderTimeout))
+	if err != nil && !errors.Is(err, errNoTimeout) {
+		// Errors here indicate that the client sent an invalid timeout header, so
+		// the error text is safe to send back.
+		return nil, nil, connect.NewError(connect.CodeInvalidArgument, err.Error()).WithCause(err)
+	} else if err != nil {
+		// err wraps errNoTimeout, nothing to do.
+		return request.Context(), nil, nil //nolint:nilerr
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), timeout)
+	return ctx, cancel, nil
+}
+
+// newGRPCHandlerConn negotiates the compression for a gRPC or gRPC-Web
+// stream, writes the protocol's response headers, and populates the stream's
+// CallInfo. If negotiation fails, the returned conn writes the error.
+func newGRPCHandlerConn(
+	ctx context.Context,
+	procedureHandler *handler,
+	stream *serverStream,
+	web bool,
+) (handlerConn, *connect.Error) {
+	request, responseWriter, info := stream.request, stream.responseWriter, &stream.info
+	// We need to parse metadata before entering the interceptor stack; we'll
+	// send the error to the client later on.
+	requestCompression, responseCompression, failed := negotiateCompression(
+		procedureHandler.compressionPools,
+		getHeaderCanonical(request.Header, grpcHeaderCompression),
+		getHeaderCanonical(request.Header, grpcHeaderAcceptCompression),
+	)
+	if failed == nil {
+		failed = checkServerStreamsCanFlush(procedureHandler.spec, responseWriter)
+	}
+
+	// Write any remaining headers here:
+	// (1) any writes to the stream will implicitly send the headers, so we
+	// should get all of gRPC's required response headers ready.
+	// (2) interceptors should be able to see these headers.
+	//
+	// Since we know that these header keys are already in canonical form, we can
+	// skip the normalization in Header.Set.
+	header := responseWriter.Header()
+	header[headerContentType] = []string{getHeaderCanonical(request.Header, headerContentType)}
+	header[grpcHeaderAcceptCompression] = []string{procedureHandler.compressionPools.CommaSeparatedNames()}
+	if responseCompression != connect.CompressionNameIdentity {
+		header[grpcHeaderCompression] = []string{responseCompression}
+	}
+
+	codecName := grpcCodecForContentType(web, getHeaderCanonical(request.Header, headerContentType))
+	codec := procedureHandler.codecs.Get(codecName) // handler.go guarantees this is not nil
+	info.Protocol = connect.ProtocolNameGRPC
+	if web {
+		info.Protocol = connect.ProtocolNameGRPCWeb
+	}
+	info.Codec = codecName
+	info.RequestEncoding = requestCompression
+	info.ResponseEncoding = responseCompression
+	return &grpcHandlerConn{
+		web:      web,
+		protobuf: procedureHandler.codecs.Protobuf(), // for errors
+		marshaler: grpcMarshaler{
+			envelopeWriter: envelopeWriter{
+				ctx:              ctx,
+				sender:           &stream.sender,
+				compressionPool:  procedureHandler.compressionPools.Get(responseCompression),
+				codec:            codec,
+				compressMinBytes: procedureHandler.compressMinBytes,
+				sendMaxBytes:     procedureHandler.sendMaxBytes,
+				stats:            &info.SendStats,
+			},
+		},
+		unmarshaler: grpcUnmarshaler{
+			envelopeReader: envelopeReader{
+				ctx:             ctx,
+				reader:          serverRequestBody{request},
+				codec:           codec,
+				compressionPool: procedureHandler.compressionPools.Get(requestCompression),
+				readMaxBytes:    procedureHandler.readMaxBytes,
+				stats:           &info.ReceiveStats,
+			},
+			web: web,
+		},
+	}, failed
 }
 
 func grpcValidateResponse(
@@ -1006,6 +905,15 @@ func grpcWriteWebStatus(buffer *bytes.Buffer, status, message, details string) {
 		buffer.WriteString(details)
 		buffer.WriteString("\r\n")
 	}
+}
+
+// hasCustomHeader reports whether header has any keys other than protocol
+// headers.
+func hasCustomHeader(header *connect.Header) bool {
+	for range userHeaders(header) {
+		return true
+	}
+	return false
 }
 
 // grpcPercentEncode follows RFC 3986 Section 2.1 and the gRPC HTTP/2 spec.

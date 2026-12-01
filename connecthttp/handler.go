@@ -17,14 +17,14 @@ package connecthttp
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"net/url"
+	"slices"
+	"strings"
 
 	"connectrpc.com/connect/v2"
 )
-
-// streamingHandlerFunc is the signature of a streaming RPC from the handler's
-// perspective.
-type streamingHandlerFunc func(context.Context, streamingHandlerConn, *connect.CallInfo) error
 
 // A handler is the server-side implementation of a single RPC defined by a
 // service schema.
@@ -33,37 +33,89 @@ type streamingHandlerFunc func(context.Context, streamingHandlerConn, *connect.C
 // the binary Protobuf and JSON codecs. They support gzip compression using the
 // standard library's [compress/gzip].
 type handler struct {
-	spec             connect.Spec
-	implementation   streamingHandlerFunc
-	protocolHandlers map[string][]protocolHandler // Method to protocol handlers
-	allowMethod      string                       // Allow header
-	acceptPost       string                       // Accept-Post header
+	server                       *connect.Server
+	spec                         connect.Spec
+	codecs                       readOnlyCodecs
+	compressionPools             readOnlyCompressionPools
+	compressMinBytes             int
+	readMaxBytes                 int
+	sendMaxBytes                 int
+	requireConnectProtocolHeader bool
+	protocols                    map[string]protocolType // POST Content-Type to protocol
+	allowGet                     bool                    // Connect unary GET
+	allowMethod                  string                  // Allow header
+	acceptPost                   string                  // Accept-Post header
+}
+
+// newProcedureHandler returns an [http.Handler] for a single procedure that
+// negotiates the wire protocol and dispatches through [connect.Server.Call].
+func newProcedureHandler(server *connect.Server, spec connect.Spec, opts *options) http.Handler {
+	opts = opts.forSpec(spec)
+	codecs := newReadOnlyCodecs(opts.codecs)
+	connectProtocol, connectPrefix := connectStreamProtocol, connectStreamingContentTypePrefix
+	if spec.StreamType == connect.StreamTypeUnary {
+		connectProtocol, connectPrefix = connectUnaryProtocol, connectUnaryContentTypePrefix
+	}
+	protocols := make(map[string]protocolType)
+	for _, name := range codecs.Names() {
+		addContentTypes(protocols, connectProtocol, connectPrefix, name)
+		addContentTypes(protocols, grpcProtocol, grpcContentTypePrefix, name)
+		addContentTypes(protocols, grpcWebProtocol, grpcWebContentTypePrefix, name)
+	}
+	if codecs.Get(connect.CodecNameProto) != nil {
+		// The bare gRPC content types imply Protobuf.
+		protocols[grpcContentTypeDefault] = grpcProtocol
+		protocols[grpcWebContentTypeDefault] = grpcWebProtocol
+	}
+	allowGet := spec.StreamType == connect.StreamTypeUnary && spec.IdempotencyLevel == connect.IdempotencyNoSideEffects
+	allowMethod := http.MethodPost
+	if allowGet {
+		allowMethod = http.MethodGet + ", " + http.MethodPost
+	}
+	compressionPools := newReadOnlyCompressionPools(opts.compressors)
+	return &handler{
+		server:                       server,
+		spec:                         spec,
+		codecs:                       codecs,
+		compressionPools:             compressionPools,
+		compressMinBytes:             opts.compressMinBytes,
+		readMaxBytes:                 opts.readMaxBytes,
+		sendMaxBytes:                 opts.sendMaxBytes,
+		requireConnectProtocolHeader: opts.requireConnectProtocolHeader,
+		protocols:                    protocols,
+		allowGet:                     allowGet,
+		allowMethod:                  allowMethod,
+		acceptPost:                   strings.Join(slices.Sorted(maps.Keys(protocols)), ", "),
+	}
 }
 
 // ServeHTTP implements [http.Handler].
 func (h *handler) ServeHTTP(responseWriter http.ResponseWriter, request *http.Request) {
-	// We don't need to defer functions to close the request body or read to
-	// EOF: the stream we construct later on already does that, and we only
-	// return early when dealing with misbehaving clients. In those cases, it's
-	// okay if we can't re-use the connection.
-	protocolHandlers := h.protocolHandlers[request.Method]
-	if len(protocolHandlers) == 0 {
+	// We don't need to defer a function to close the request body: the stream
+	// we construct later on already does that, and we only return early when
+	// dealing with misbehaving clients. In those cases, it's okay if we can't
+	// re-use the connection.
+	contentType := canonicalizeContentType(getHeaderCanonical(request.Header, headerContentType))
+
+	// Find the RPC protocol in use.
+	var protocol protocolType
+	var query url.Values
+	switch {
+	case request.Method == http.MethodPost:
+		protocol = h.protocols[contentType]
+	case request.Method == http.MethodGet && h.allowGet:
+		// Connect GET requests name the codec in the query.
+		query = request.URL.Query()
+		codecName := query.Get(connectUnaryEncodingQueryParameter)
+		if h.protocols[connectUnaryContentTypePrefix+codecName] == connectUnaryProtocol {
+			protocol = connectUnaryProtocol
+		}
+	default:
 		responseWriter.Header().Set("Allow", h.allowMethod)
 		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-
-	contentType := canonicalizeContentType(getHeaderCanonical(request.Header, headerContentType))
-
-	// Find our implementation of the RPC protocol in use.
-	var protocolHandler protocolHandler
-	for _, handler := range protocolHandlers {
-		if handler.CanHandlePayload(request, contentType) {
-			protocolHandler = handler
-			break
-		}
-	}
-	if protocolHandler == nil {
+	if protocol == unknownProtocol {
 		responseWriter.Header().Set("Accept-Post", h.acceptPost)
 		responseWriter.WriteHeader(http.StatusUnsupportedMediaType)
 		return
@@ -87,86 +139,54 @@ func (h *handler) ServeHTTP(responseWriter http.ResponseWriter, request *http.Re
 	}
 
 	// Establish a stream and serve the RPC.
-	setHeaderCanonical(request.Header, headerContentType, contentType)
+	if values := request.Header[headerContentType]; len(values) != 1 || values[0] != contentType {
+		setHeaderCanonical(request.Header, headerContentType, contentType)
+	}
 	setHeaderCanonical(request.Header, headerHost, request.Host)
-	ctx, cancel, timeoutErr := protocolHandler.SetTimeout(request) //nolint: contextcheck
+	isGRPC := protocol == grpcProtocol || protocol == grpcWebProtocol
+	setTimeout := connectSetTimeout
+	if isGRPC {
+		setTimeout = grpcSetTimeout
+	}
+	ctx, cancel, timeoutErr := setTimeout(request) //nolint: contextcheck
 	if timeoutErr != nil {
 		ctx = request.Context()
 	}
 	if cancel != nil {
 		defer cancel()
 	}
-	info := &connect.CallInfo{TransportInfo: &ServerInfo{request: request}}
-	// Copy the request only when the timeout changed the context.
-	connRequest := request
-	if ctx != request.Context() {
-		connRequest = request.WithContext(ctx)
+	unary := h.spec.StreamType == connect.StreamTypeUnary
+	stream := &serverStream{
+		request:        request,
+		responseWriter: responseWriter,
+		serverInfo:     ServerInfo{request: request},
+		sender:         writeSender{writer: responseWriter},
+		unary:          unary,
+		singleRequest:  unary || h.spec.StreamType == connect.StreamTypeServer,
 	}
-	connCloser, ok := protocolHandler.NewConn(
-		responseWriter,
-		connRequest,
-		info,
-	)
-	if !ok {
-		// Failed to create stream, usually because client used an unknown
-		// compression algorithm. Nothing further to do.
-		return
+	info := &stream.info
+	info.TransportInfo = &stream.serverInfo
+	var failed *connect.Error
+	if isGRPC {
+		stream.conn, failed = newGRPCHandlerConn(ctx, h, stream, protocol == grpcWebProtocol)
+	} else {
+		stream.conn, failed = newConnectHandlerConn(ctx, h, stream, query)
 	}
-	if timeoutErr != nil {
-		_ = connCloser.Close(timeoutErr)
-		return
+	switch {
+	case failed != nil:
+		// Negotiation failed, usually because the client used an unknown
+		// compression algorithm.
+		stream.close(ctx, failed)
+	case timeoutErr != nil:
+		stream.close(ctx, timeoutErr)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		// A zero timeout expires before the RPC starts. Report it here, since
+		// the implementation may never check its context.
+		stream.close(ctx, wrapIfContextError(ctx.Err()))
+	default:
+		info.Spec = h.spec
+		info.PeerAddr = request.RemoteAddr
+		fromHTTPHeader(info.RequestHeader(), request.Header)
+		stream.close(ctx, h.server.Call(ctx, h.spec.Procedure, info, stream))
 	}
-	// A zero timeout expires before the RPC starts. Report it here, since the
-	// implementation may never check its context.
-	if err := ctx.Err(); errors.Is(err, context.DeadlineExceeded) {
-		_ = connCloser.Close(wrapIfContextError(err))
-		return
-	}
-	_ = connCloser.Close(h.implementation(ctx, connCloser, info))
-}
-
-type handlerConfig struct {
-	Compressors                  []connect.Compressor
-	Codecs                       []connect.Codec
-	CompressMinBytes             int
-	Procedure                    string
-	Schema                       any
-	RequireConnectProtocolHeader bool
-	IdempotencyLevel             connect.IdempotencyLevel
-	ReadMaxBytes                 int
-	SendMaxBytes                 int
-	StreamType                   connect.StreamType
-}
-
-func (c *handlerConfig) newSpec() connect.Spec {
-	return connect.Spec{
-		StreamType:       c.StreamType,
-		IdempotencyLevel: c.IdempotencyLevel,
-		Schema:           c.Schema,
-		Procedure:        c.Procedure,
-	}
-}
-
-func (c *handlerConfig) newProtocolHandlers() []protocolHandler {
-	protocols := []protocol{
-		&protocolConnect{},
-		&protocolGRPC{web: false},
-		&protocolGRPC{web: true},
-	}
-	handlers := make([]protocolHandler, 0, len(protocols))
-	codecs := newReadOnlyCodecs(c.Codecs)
-	compressors := newReadOnlyCompressionPools(c.Compressors)
-	for _, protocol := range protocols {
-		handlers = append(handlers, protocol.NewHandler(&protocolHandlerParams{
-			spec:                         c.newSpec(),
-			Codecs:                       codecs,
-			CompressionPools:             compressors,
-			CompressMinBytes:             c.CompressMinBytes,
-			ReadMaxBytes:                 c.ReadMaxBytes,
-			SendMaxBytes:                 c.SendMaxBytes,
-			RequireConnectProtocolHeader: c.RequireConnectProtocolHeader,
-			IdempotencyLevel:             c.IdempotencyLevel,
-		}))
-	}
-	return handlers
 }

@@ -21,7 +21,6 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 
 	"connectrpc.com/connect/v2"
@@ -51,9 +50,9 @@ var errNoTimeout = errors.New("no timeout")
 //
 // For example, connect supports the gRPC protocol using this abstraction. Among
 // many other things, the protocol implementation is responsible for
-// translating timeouts from Go contexts to HTTP and vice versa. For gRPC, it
-// converts timeouts to and from strings (for example, 10*time.Second <->
-// "10S"), and puts those strings into the "Grpc-Timeout" HTTP header. Other
+// translating timeouts from Go contexts to HTTP. For gRPC, it converts
+// timeouts to strings (for example, 10*time.Second -> "10S"), and puts those
+// strings into the "Grpc-Timeout" HTTP header. Other
 // protocols might encode durations differently, put them into a different HTTP
 // header, or ignore them entirely.
 //
@@ -61,52 +60,7 @@ var errNoTimeout = errors.New("no timeout")
 // to separate the protocol-specific portions of connect from the
 // protocol-agnostic plumbing.
 type protocol interface {
-	NewHandler(*protocolHandlerParams) protocolHandler
 	NewClient(*protocolClientParams) (protocolClient, error)
-}
-
-// HandlerParams are the arguments provided to a Protocol's NewHandler
-// method, bundled into a struct to allow backward-compatible argument
-// additions. Protocol implementations should take care to use the supplied
-// spec rather than constructing their own, since new fields may have been
-// added.
-type protocolHandlerParams struct {
-	spec                         connect.Spec
-	Codecs                       readOnlyCodecs
-	CompressionPools             readOnlyCompressionPools
-	CompressMinBytes             int
-	ReadMaxBytes                 int
-	SendMaxBytes                 int
-	RequireConnectProtocolHeader bool
-	IdempotencyLevel             connect.IdempotencyLevel
-}
-
-// Handler is the server side of a protocol. HTTP handlers typically support
-// multiple protocols, codecs, and compressors.
-type protocolHandler interface {
-	// Methods is the set of HTTP methods the protocol can handle.
-	Methods() map[string]struct{}
-
-	// ContentTypes is the set of HTTP Content-Types that the protocol can
-	// handle.
-	ContentTypes() map[string]struct{}
-
-	// SetTimeout runs before NewStream. Implementations may inspect the HTTP
-	// request, parse any timeout set by the client, and return a modified
-	// context and cancellation function.
-	//
-	// If the client didn't send a timeout, SetTimeout should return the
-	// request's context, a nil cancellation function, and a nil error.
-	SetTimeout(*http.Request) (context.Context, context.CancelFunc, error)
-
-	// CanHandlePayload returns true if the protocol can handle an HTTP request.
-	// This is called after the request method is validated, so we only need to
-	// be concerned with the content type/payload specifically.
-	CanHandlePayload(*http.Request, string) bool
-
-	// NewConn constructs a HandlerConn for the message exchange. It populates
-	// the [connect.CallInfo]'s codec, encoding, and stats fields.
-	NewConn(http.ResponseWriter, *http.Request, *connect.CallInfo) (handlerConnCloser, bool)
 }
 
 // ClientParams are the arguments provided to a Protocol's NewClient method,
@@ -160,98 +114,13 @@ type streamingClientConn interface {
 	onResponseReceive(fn func(*http.Response))
 }
 
-// errorTranslatingHandlerConnCloser wraps a handlerConnCloser to ensure that
-// we always return coded errors (or io.EOF) to users and write coded errors
-// to the network.
-//
-// It's used in protocol implementations.
-type errorTranslatingHandlerConnCloser struct {
-	handlerConnCloser
-
-	toWire   func(error) error
-	fromWire func(error) error
-}
-
-func (hc *errorTranslatingHandlerConnCloser) Send(msg any) error {
-	return hc.fromWire(hc.handlerConnCloser.Send(msg))
-}
-
-func (hc *errorTranslatingHandlerConnCloser) Receive(msg any) error {
-	return hc.fromWire(hc.handlerConnCloser.Receive(msg))
-}
-
-func (hc *errorTranslatingHandlerConnCloser) Close(err error) error {
-	closeErr := hc.handlerConnCloser.Close(hc.toWire(err))
-	return hc.fromWire(closeErr)
-}
-
-func (hc *errorTranslatingHandlerConnCloser) getHTTPMethod() string {
-	if methoder, ok := hc.handlerConnCloser.(interface{ getHTTPMethod() string }); ok {
-		return methoder.getHTTPMethod()
-	}
-	return http.MethodPost
-}
-
-// wrapHandlerConnWithCodedErrors ensures that we (1) scrub handler errors
-// before writing them to the network, and (2) return *Errors (or io.EOF) from
-// all exported APIs.
-func wrapHandlerConnWithCodedErrors(ctx context.Context, conn handlerConnCloser) handlerConnCloser {
-	return &errorTranslatingHandlerConnCloser{
-		handlerConnCloser: conn,
-		toWire: func(err error) error {
-			return scrubHandlerError(ctx, err)
-		},
-		fromWire: wrapIfUncoded,
-	}
-}
-
-func mappedMethodHandlers(handlers []protocolHandler) map[string][]protocolHandler {
-	methodHandlers := make(map[string][]protocolHandler)
-	for _, handler := range handlers {
-		for method := range handler.Methods() {
-			methodHandlers[method] = append(methodHandlers[method], handler)
-		}
-	}
-	return methodHandlers
-}
-
-func sortedAcceptPostValue(handlers []protocolHandler) string {
-	contentTypes := make(map[string]struct{})
-	for _, handler := range handlers {
-		for contentType := range handler.ContentTypes() {
-			contentTypes[contentType] = struct{}{}
-		}
-	}
-	accept := make([]string, 0, len(contentTypes))
-	for ct := range contentTypes {
-		accept = append(accept, ct)
-	}
-	sort.Strings(accept)
-	return strings.Join(accept, ", ")
-}
-
-// addContentTypes adds the content type for codecName. JSON requests may
-// also send "; charset=utf-8", so that variant is advertised too.
-func addContentTypes(contentTypes map[string]struct{}, prefix, codecName string) {
-	contentTypes[canonicalizeContentType(prefix+codecName)] = struct{}{}
+// addContentTypes maps the content type for codecName to protocol. JSON
+// requests may also send "; charset=utf-8", so that variant is mapped too.
+func addContentTypes(protocols map[string]protocolType, protocol protocolType, prefix, codecName string) {
+	protocols[canonicalizeContentType(prefix+codecName)] = protocol
 	if codecName == connect.CodecNameJSON {
-		contentTypes[prefix+codecNameJSONCharsetUTF8] = struct{}{}
+		protocols[prefix+codecNameJSONCharsetUTF8] = protocol
 	}
-}
-
-func sortedAllowMethodValue(handlers []protocolHandler) string {
-	methods := make(map[string]struct{})
-	for _, handler := range handlers {
-		for method := range handler.Methods() {
-			methods[method] = struct{}{}
-		}
-	}
-	allow := make([]string, 0, len(methods))
-	for ct := range methods {
-		allow = append(allow, ct)
-	}
-	sort.Strings(allow)
-	return strings.Join(allow, ", ")
 }
 
 func isCommaOrSpace(c rune) bool {
