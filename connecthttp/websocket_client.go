@@ -108,7 +108,7 @@ func newWebSocketClientStream(
 ) *websocketClientStream {
 	info.Spec = spec
 	info.PeerAddr = config.url.Host
-	info.Protocol = protocolNameWebSocket
+	info.Protocol = connect.ProtocolNameConnect
 	info.Codec = config.codec.Name()
 	info.RequestEncoding = connect.CompressionNameIdentity
 	info.ResponseEncoding = connect.CompressionNameIdentity

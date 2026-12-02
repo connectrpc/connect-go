@@ -425,7 +425,7 @@ func (t *transport) newClientState(spec connect.Spec) *clientState {
 	if t.baseURLErr != nil {
 		return &clientState{err: connect.Errorf(connect.CodeUnavailable, "invalid base URL: %v", t.baseURLErr)}
 	}
-	if opts.protocol == protocolNameWebSocket && spec.StreamType&connect.StreamTypeClient != 0 {
+	if opts.websocket && (opts.protocol == "" || opts.protocol == connect.ProtocolNameConnect) && spec.StreamType&connect.StreamTypeClient != 0 {
 		procedureURL := *t.baseURLPtr
 		procedureURL.Path = joinURLPath(t.baseURLPtr.Path, spec.Procedure)
 		config := newWebSocketClientConfig(t.httpClient, procedureURL, opts.codecs[codecIndex], opts)

@@ -79,7 +79,10 @@ func TestWebSocketRoundTrip(t *testing.T) {
 				ctx, info := connect.NewClientContext(t.Context())
 				_, err := client.Ping(ctx, &pingv1.PingRequest{})
 				assert.Nil(t, err)
+				clientInfo, ok := connecthttp.ClientInfoForContext(ctx)
+				assert.True(t, ok)
 				assert.Equal(t, info.Protocol, connect.ProtocolNameConnect)
+				assert.Equal(t, clientInfo.HTTPMethod(), http.MethodPost)
 			})
 			t.Run("client_stream", func(t *testing.T) {
 				t.Parallel()
@@ -98,7 +101,7 @@ func TestWebSocketRoundTrip(t *testing.T) {
 				ctx, info := connect.NewClientContext(t.Context())
 				_, err := callSum(ctx, client)
 				assert.Nil(t, err)
-				assert.Equal(t, info.Protocol, "connect-websocket")
+				assert.Equal(t, info.Protocol, connect.ProtocolNameConnect)
 				assert.Equal(t, info.Codec, codec)
 				assert.Equal(t, info.ResponseEncoding, connect.CompressionNameIdentity)
 				clientInfo, ok := connecthttp.ClientInfoForContext(ctx)
@@ -1024,6 +1027,27 @@ func TestWebSocketNegotiation(t *testing.T) {
 			}
 			assert.Equal(t, conn.Subprotocol(), test.wantSubprotocol)
 			assert.Nil(t, conn.CloseNow())
+		})
+	}
+}
+
+func TestWebSocketWithGRPC(t *testing.T) {
+	t.Parallel()
+	server := newWebSocketServer(t, &websocketPingServer{})
+	tests := map[string][]connecthttp.Option{
+		"websocket_first": {connecthttp.WithWebSocket(), connecthttp.WithGRPC()},
+		"grpc_first":      {connecthttp.WithGRPC(), connecthttp.WithWebSocket()},
+	}
+	for name, options := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := pingv1connect.NewPingServiceClient(connect.NewClient(
+				connecthttp.NewTransport(server.Client(), server.URL(), options...),
+			))
+			ctx, info := connect.NewClientContext(t.Context())
+			_, err := callSum(ctx, client)
+			assert.Nil(t, err)
+			assert.Equal(t, info.Protocol, connect.ProtocolNameGRPC)
 		})
 	}
 }
@@ -2115,7 +2139,7 @@ type websocketPingServer struct {
 
 func (p *websocketPingServer) CumSum(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
 	info, _ := connect.CallInfoForServerContext(ctx)
-	if info.Protocol != "connect-websocket" || info.Spec.Procedure != pingv1connect.PingServiceCumSumProcedure {
+	if info.Protocol != connect.ProtocolNameConnect || info.Spec.Procedure != pingv1connect.PingServiceCumSumProcedure {
 		return connect.Errorf(connect.CodeInternal, "unexpected call info %q %q", info.Protocol, info.Spec.Procedure)
 	}
 	if serverInfo, ok := connecthttp.ServerInfoForContext(ctx); !ok || serverInfo.HTTPMethod() != http.MethodGet {

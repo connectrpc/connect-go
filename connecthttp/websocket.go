@@ -35,8 +35,6 @@ import (
 )
 
 const (
-	protocolNameWebSocket = "connect-websocket"
-
 	websocketSubprotocolPrefix     = "connectrpc.1+"
 	websocketTimeoutQueryParameter = "connect-timeout-ms"
 
@@ -118,15 +116,16 @@ var (
 	}()
 )
 
-// WithWebSocket enables Connect over WebSocket.
+// WithWebSocket lets the Connect protocol carry client streaming and bidi
+// streaming RPCs over WebSocket.
 //
-// WebSocket carries client streaming and bidi streaming RPCs. With [Mount],
-// procedures accept WebSocket upgrades as well as the HTTP protocols. Unary
-// and server streaming procedures fail WebSocket RPCs with
-// [connect.CodeUnimplemented]. With [NewTransport], clients call client
-// streaming and bidi streaming RPCs over WebSocket and the rest with the
-// Connect protocol. Use [WithConditionalOptions] to enable it for some
-// procedures.
+// With [Mount], procedures accept WebSocket upgrades as well as HTTP
+// requests. Unary and server streaming procedures fail WebSocket RPCs with
+// [connect.CodeUnimplemented]. With [NewTransport], Connect clients call
+// client streaming and bidi streaming RPCs over WebSocket and the rest over
+// HTTP. The gRPC and gRPC-Web protocols don't use WebSocket, so this option
+// has no effect when combined with [WithGRPC] or [WithGRPCWeb]. Use
+// [WithConditionalOptions] to enable it for some procedures.
 //
 // Request metadata travels in the first WebSocket message. A server accepts
 // only the header names set with [WithWebSocketAllowedHeaders]. Any other
@@ -195,10 +194,7 @@ func WithWebSocketAllowedOrigins(origins ...string) Option {
 
 type websocketOption struct{}
 
-func (websocketOption) apply(opts *options) {
-	opts.protocol = protocolNameWebSocket
-	opts.websocket = true
-}
+func (websocketOption) apply(opts *options) { opts.websocket = true }
 
 type websocketAllowedHeadersOption []string
 

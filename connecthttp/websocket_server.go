@@ -417,7 +417,7 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 	info := &connect.CallInfo{TransportInfo: &ServerInfo{request: request}}
 	info.Spec = spec
 	info.PeerAddr = request.RemoteAddr
-	info.Protocol = protocolNameWebSocket
+	info.Protocol = connect.ProtocolNameConnect
 	info.Codec = codec.Name()
 	info.RequestEncoding = connect.CompressionNameIdentity
 	info.ResponseEncoding = connect.CompressionNameIdentity
