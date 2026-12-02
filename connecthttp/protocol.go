@@ -276,7 +276,8 @@ func discard(reader io.Reader) (int64, error) {
 // Content-Encoding and Accept-Encoding headers.
 func negotiateCompression( //nolint:nonamedreturns
 	availableCompressors readOnlyCompressionPools,
-	sent, accept string,
+	sent string,
+	accept []string,
 ) (requestCompression, responseCompression string, clientVisibleErr *connect.Error) {
 	requestCompression = connect.CompressionNameIdentity
 	if sent != "" && sent != connect.CompressionNameIdentity {
@@ -303,13 +304,15 @@ func negotiateCompression( //nolint:nonamedreturns
 	responseCompression = requestCompression
 	// If we're not already planning to compress the response, check whether the
 	// client requested a compression algorithm we support.
-	if responseCompression == connect.CompressionNameIdentity && accept != "" {
-		for name := range strings.FieldsFuncSeq(accept, isCommaOrSpace) {
-			if availableCompressors.Contains(name) {
-				// We found a mutually supported compression algorithm. Unlike standard
-				// HTTP, there's no preference weighting, so can bail out immediately.
-				responseCompression = name
-				break
+	if responseCompression == connect.CompressionNameIdentity {
+		for _, value := range accept {
+			for name := range strings.FieldsFuncSeq(value, isCommaOrSpace) {
+				if availableCompressors.Contains(name) {
+					// We found a mutually supported compression algorithm. Unlike standard
+					// HTTP, there's no preference weighting, so can bail out immediately.
+					responseCompression = name
+					return requestCompression, responseCompression, nil
+				}
 			}
 		}
 	}

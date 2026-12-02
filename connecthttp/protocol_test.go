@@ -104,32 +104,32 @@ func TestNegotiateCompression(t *testing.T) {
 		name         string
 		pools        readOnlyCompressionPools
 		sent         string
-		accept       string
+		accept       []string
 		wantRequest  string
 		wantResponse string
 		wantErrCode  connect.Code
 	}{{
 		name:         "server supports gzip only",
 		pools:        pools("gzip"),
-		accept:       "gzip,br,zstd",
+		accept:       []string{"gzip,br,zstd"},
 		wantRequest:  "identity",
 		wantResponse: "gzip",
 	}, {
 		name:         "client order wins",
 		pools:        pools("gzip", "zstd", "br"),
-		accept:       "br,gzip,zstd",
+		accept:       []string{"br,gzip,zstd"},
 		wantRequest:  "identity",
 		wantResponse: "br",
 	}, {
 		name:         "client order wins over server order",
 		pools:        pools("br", "gzip"),
-		accept:       "gzip,br",
+		accept:       []string{"gzip,br"},
 		wantRequest:  "identity",
 		wantResponse: "gzip",
 	}, {
 		name:         "skips unsupported client preferences",
 		pools:        pools("gzip"),
-		accept:       "zstd,br,gzip",
+		accept:       []string{"zstd,br,gzip"},
 		wantRequest:  "identity",
 		wantResponse: "gzip",
 	}, {
@@ -138,7 +138,7 @@ func TestNegotiateCompression(t *testing.T) {
 		name:         "request encoding echoed",
 		pools:        pools("br", "gzip"),
 		sent:         "gzip",
-		accept:       "br,gzip",
+		accept:       []string{"br,gzip"},
 		wantRequest:  "gzip",
 		wantResponse: "gzip",
 	}, {
@@ -151,39 +151,51 @@ func TestNegotiateCompression(t *testing.T) {
 		name:         "explicit identity request encoding",
 		pools:        pools("br", "gzip"),
 		sent:         "identity",
-		accept:       "gzip,br",
+		accept:       []string{"gzip,br"},
 		wantRequest:  "identity",
 		wantResponse: "gzip",
 	}, {
 		name:         "no mutually supported encoding",
 		pools:        pools("gzip"),
-		accept:       "br,zstd",
+		accept:       []string{"br,zstd"},
 		wantRequest:  "identity",
 		wantResponse: "identity",
 	}, {
 		name:         "identity accepted",
 		pools:        pools("gzip"),
-		accept:       "identity",
+		accept:       []string{"identity"},
 		wantRequest:  "identity",
 		wantResponse: "identity",
 	}, {
 		name:         "space separated accept",
 		pools:        pools("br", "gzip"),
-		accept:       "gzip, br",
+		accept:       []string{"gzip, br"},
 		wantRequest:  "identity",
 		wantResponse: "gzip",
 	}, {
 		name:         "no compressors registered",
 		pools:        pools(),
-		accept:       "gzip,br",
+		accept:       []string{"gzip,br"},
 		wantRequest:  "identity",
 		wantResponse: "identity",
 	}, {
 		name:        "unknown request encoding",
 		pools:       pools("gzip"),
 		sent:        "br",
-		accept:      "gzip",
+		accept:      []string{"gzip"},
 		wantErrCode: connect.CodeUnimplemented,
+	}, {
+		name:         "multiple accept header lines",
+		pools:        pools("gzip"),
+		accept:       []string{"br", "gzip"},
+		wantRequest:  "identity",
+		wantResponse: "gzip",
+	}, {
+		name:         "multiple accept header lines with comma list",
+		pools:        pools("gzip"),
+		accept:       []string{"br, deflate", "zstd, gzip"},
+		wantRequest:  "identity",
+		wantResponse: "gzip",
 	}}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -213,7 +225,7 @@ func BenchmarkNegotiateCompression(b *testing.B) {
 	b.Run("default", func(b *testing.B) {
 		available := pools(connect.CompressionNameGzip)
 		for b.Loop() {
-			_, _, _ = negotiateCompression(available, "", "gzip")
+			_, _, _ = negotiateCompression(available, "", []string{"gzip"})
 		}
 		b.ReportAllocs()
 	})
@@ -221,7 +233,7 @@ func BenchmarkNegotiateCompression(b *testing.B) {
 	b.Run("multiple compressors", func(b *testing.B) {
 		available := pools(connect.CompressionNameGzip, "zstd", "br")
 		for b.Loop() {
-			_, _, _ = negotiateCompression(available, "", "gzip,br,zstd")
+			_, _, _ = negotiateCompression(available, "", []string{"gzip,br,zstd"})
 		}
 		b.ReportAllocs()
 	})
@@ -229,7 +241,7 @@ func BenchmarkNegotiateCompression(b *testing.B) {
 	b.Run("no mutually supported encoding", func(b *testing.B) {
 		available := pools(connect.CompressionNameGzip)
 		for b.Loop() {
-			_, _, _ = negotiateCompression(available, "", "br,zstd")
+			_, _, _ = negotiateCompression(available, "", []string{"br,zstd"})
 		}
 		b.ReportAllocs()
 	})

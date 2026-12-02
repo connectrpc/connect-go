@@ -165,17 +165,18 @@ func (h *connectHandler) NewConn(
 	query := request.URL.Query()
 	// We need to parse metadata before entering the interceptor stack; we'll
 	// send the error to the client later on.
-	var contentEncoding, acceptEncoding string
+	var contentEncoding string
+	var acceptEncoding []string
 	if h.spec.StreamType == connect.StreamTypeUnary {
 		if request.Method == http.MethodGet {
 			contentEncoding = query.Get(connectUnaryCompressionQueryParameter)
 		} else {
 			contentEncoding = getHeaderCanonical(request.Header, connectUnaryHeaderCompression)
 		}
-		acceptEncoding = getHeaderCanonical(request.Header, connectUnaryHeaderAcceptCompression)
+		acceptEncoding = request.Header[connectUnaryHeaderAcceptCompression]
 	} else {
 		contentEncoding = getHeaderCanonical(request.Header, connectStreamingHeaderCompression)
-		acceptEncoding = getHeaderCanonical(request.Header, connectStreamingHeaderAcceptCompression)
+		acceptEncoding = request.Header[connectStreamingHeaderAcceptCompression]
 	}
 	requestCompression, responseCompression, failed := negotiateCompression(
 		h.CompressionPools,
