@@ -148,14 +148,14 @@ var (
 // The server waits up to 10 seconds for the first message.
 //
 // An [*http.Client] works as is. Its Timeout bounds only the handshake. Use
-// a context deadline to bound an RPC.
+// a context deadline to bound an RPC. Clients don't follow redirects. A
+// redirect fails the dial with [connect.CodeUnknown].
 //
 // Any other [HTTPClient] must return the 101 response with its body
 // unchanged. The body must implement [io.ReadWriteCloser]. A client that
 // buffers or wraps the body fails the dial with [connect.CodeInternal]. An
-// inner [*http.Client] with a Timeout wraps the body. The client follows
-// redirects with its own policy. It can't follow a redirect to a ws or wss
-// URL.
+// inner [*http.Client] with a Timeout wraps the body. A client that follows
+// a redirect also fails the dial with [connect.CodeInternal].
 func WithWebSocket() Option {
 	return websocketOption{}
 }
@@ -179,6 +179,10 @@ func WithWebSocketAllowedHeaders(names ...string) Option {
 // WithWebSocketAllowedOrigins sets the origins that may open a WebSocket
 // from another origin. The list is empty by default. Same-origin handshakes
 // and handshakes without an Origin header are always accepted.
+//
+// On a TLS connection a same-origin Origin must use https. Behind a proxy
+// that terminates TLS the server can't check the scheme. Serve the host with
+// HSTS so a page on plain http can't open a WebSocket.
 //
 // An entry is an origin as in CORS, such as https://example.com. It is compared
 // with the Origin header as a whole, including the scheme and the port,

@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -933,6 +935,7 @@ func TestWebSocketNegotiation(t *testing.T) {
 	tests := []struct {
 		name            string
 		server          *memhttp.Server
+		procedure       string
 		header          http.Header
 		offer           []string
 		wantSubprotocol string
@@ -953,6 +956,16 @@ func TestWebSocketNegotiation(t *testing.T) {
 		{
 			name:       "cross_origin",
 			server:     server,
+			header:     http.Header{"Origin": {"http://evil.example"}},
+			offer:      []string{"connectrpc.1+json"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			// Spec Section 4.4: connection checks come before the procedure's
+			// stream type, so a cross-origin page can't list procedures.
+			name:       "cross_origin_unary",
+			server:     server,
+			procedure:  pingv1connect.PingServicePingProcedure,
 			header:     http.Header{"Origin": {"http://evil.example"}},
 			offer:      []string{"connectrpc.1+json"},
 			wantStatus: http.StatusForbidden,
@@ -987,8 +1000,12 @@ func TestWebSocketNegotiation(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			// Bidi is the only procedure that requireHTTP2 also wraps.
-			conn, response, err := websocket.Dial(t.Context(), test.server.URL()+pingv1connect.PingServiceCumSumProcedure, &websocket.DialOptions{
+			procedure := test.procedure
+			if procedure == "" {
+				// Bidi is the only procedure that requireHTTP2 also wraps.
+				procedure = pingv1connect.PingServiceCumSumProcedure
+			}
+			conn, response, err := websocket.Dial(t.Context(), test.server.URL()+procedure, &websocket.DialOptions{
 				HTTPClient:   &http.Client{Transport: test.server.TransportHTTP1()},
 				HTTPHeader:   test.header,
 				Subprotocols: test.offer,
@@ -999,6 +1016,7 @@ func TestWebSocketNegotiation(t *testing.T) {
 			if test.wantStatus != 0 {
 				assert.NotNil(t, err)
 				assert.Equal(t, response.StatusCode, test.wantStatus)
+				assert.Equal(t, response.Header.Get("Cache-Control"), "no-store")
 				return
 			}
 			if err != nil {
@@ -1006,6 +1024,103 @@ func TestWebSocketNegotiation(t *testing.T) {
 			}
 			assert.Equal(t, conn.Subprotocol(), test.wantSubprotocol)
 			assert.Nil(t, conn.CloseNow())
+		})
+	}
+}
+
+func TestWebSocketSecureOrigin(t *testing.T) {
+	t.Parallel()
+	server := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(server, &websocketPingServer{})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, server, connecthttp.WithWebSocket(), connecthttp.WithWebSocketAllowedOrigins("http://app.example"))
+	tests := []struct {
+		name          string
+		tls           bool
+		origin        string
+		wantForbidden bool
+	}{
+		{name: "tls_https", tls: true, origin: "https://api.example"},
+		{name: "tls_no_origin", tls: true},
+		{name: "tls_http", tls: true, origin: "http://api.example", wantForbidden: true},
+		{name: "tls_http_allowed", tls: true, origin: "http://app.example"},
+		{name: "plain_http", origin: "http://api.example"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example"+pingv1connect.PingServiceCumSumProcedure, nil)
+			request.Header.Set("Connection", "Upgrade")
+			request.Header.Set("Upgrade", "websocket")
+			request.Header.Set("Sec-WebSocket-Version", "13")
+			request.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+			request.Header.Set("Sec-WebSocket-Protocol", "connectrpc.1+json")
+			if test.origin != "" {
+				request.Header.Set("Origin", test.origin)
+			}
+			if test.tls {
+				request.TLS = &tls.ConnectionState{}
+			}
+			// The recorder can't be hijacked, so an accepted handshake gets no
+			// further than the 101.
+			recorder := httptest.NewRecorder()
+			mux.ServeHTTP(recorder, request)
+			if test.wantForbidden {
+				assert.Equal(t, recorder.Code, http.StatusForbidden)
+			} else {
+				assert.Equal(t, recorder.Code, http.StatusSwitchingProtocols)
+			}
+		})
+	}
+}
+
+func TestWebSocketClientRedirect(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		wrap     bool
+		wantCode connect.Code
+	}{
+		{name: "http_client", wantCode: connect.CodeUnknown},
+		// The wrapped client follows the redirect itself.
+		{name: "wrapped_http_client", wrap: true, wantCode: connect.CodeInternal},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			receivedMetadata := make(chan bool, 1)
+			server := memhttptest.NewServer(t, http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+				if path, ok := strings.CutPrefix(request.URL.Path, "/redirect"); ok {
+					http.Redirect(response, request, path, http.StatusTemporaryRedirect)
+					return
+				}
+				conn, err := websocket.Accept(response, request, &websocket.AcceptOptions{Subprotocols: []string{"connectrpc.1+proto"}})
+				if err != nil {
+					return
+				}
+				_, _, err = conn.Read(request.Context())
+				receivedMetadata <- err == nil
+				_ = conn.CloseNow()
+			}))
+			var httpClient connecthttp.HTTPClient = &http.Client{Transport: server.TransportHTTP1()}
+			if test.wrap {
+				httpClient = httpClientFunc(httpClient.Do)
+			}
+			client := pingv1connect.NewPingServiceClient(connect.NewClient(
+				connecthttp.NewTransport(httpClient, server.URL()+"/redirect", connecthttp.WithWebSocket()),
+			))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx, info := connect.NewClientContext(ctx)
+			info.RequestHeader().Set("Authorization", "Bearer token")
+			_, err := callSum(ctx, client)
+			assert.Equal(t, connect.CodeOf(err), test.wantCode)
+			if test.wrap {
+				// The client must not send M to the redirect's target.
+				assert.False(t, <-receivedMetadata)
+			} else {
+				assert.Equal(t, len(receivedMetadata), 0)
+			}
 		})
 	}
 }

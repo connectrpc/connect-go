@@ -54,14 +54,13 @@ func newWebSocketClientConfig(
 	if stdClient, ok := httpClient.(*http.Client); ok {
 		client = *stdClient
 	} else {
-		// coder only takes an *http.Client. The wrapped client follows
-		// redirects with its own policy.
-		client = http.Client{
-			Transport: &websocketDoTransport{httpClient: httpClient},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		// coder only takes an *http.Client.
+		client = http.Client{Transport: &websocketDoTransport{httpClient: httpClient}}
+	}
+	// RFC 008 forbids following a redirect. M would carry the request headers
+	// to the new host.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	next := client.Transport
 	if next == nil {
@@ -460,6 +459,9 @@ func (t *websocketDoTransport) RoundTrip(request *http.Request) (*http.Response,
 		return nil, fmt.Errorf("%w: no response", errWebSocketHTTPClient)
 	case response.StatusCode != http.StatusSwitchingProtocols:
 		return response, nil
+	case response.Request != nil && response.Request.URL.String() != request.URL.String():
+		_ = response.Body.Close()
+		return nil, fmt.Errorf("%w: it followed a redirect to %s", errWebSocketHTTPClient, response.Request.URL.Redacted())
 	}
 	if _, ok := response.Body.(io.ReadWriteCloser); !ok {
 		if response.Body != nil {

@@ -362,14 +362,17 @@ func (s *websocketServerStream) fail(err error) error {
 
 func newWebSocketHandler(server *connect.Server, spec connect.Spec, opts *options, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
-		switch {
-		case !websocketIsUpgrade(request):
+		if !websocketIsUpgrade(request) {
 			next.ServeHTTP(responseWriter, request)
-		case !opts.websocket:
-			http.Error(responseWriter, "WebSocket is not enabled for this procedure", http.StatusBadRequest)
-		default:
-			websocketServe(server, spec, opts, responseWriter, request)
+			return
 		}
+		// A cache must not store a refused handshake for the procedure's URL.
+		responseWriter.Header().Set("Cache-Control", "no-store")
+		if !opts.websocket {
+			http.Error(responseWriter, "WebSocket is not enabled for this procedure", http.StatusBadRequest)
+			return
+		}
+		websocketServe(server, spec, opts, responseWriter, request)
 	})
 }
 
@@ -379,13 +382,19 @@ func websocketServe(server *connect.Server, spec connect.Spec, opts *options, re
 		http.Error(responseWriter, "no supported Connect subprotocol offered", http.StatusBadRequest)
 		return
 	}
+	allowedOrigin := websocketIsAllowedOrigin(request.Header, opts.websocketAllowedOrigins)
+	// coder's same-origin check compares only the host.
+	if !allowedOrigin && request.TLS != nil && !websocketIsSecureOrigin(request.Header) {
+		http.Error(responseWriter, "request Origin must use https on a TLS connection", http.StatusForbidden)
+		return
+	}
 	hijacker := &websocketHijacker{ResponseWriter: responseWriter}
 	hijacker.counter.setReadLimit(-1)
 	// Accept checks the Origin and writes 403 for a cross-origin handshake
 	// that isn't allowed. Its OriginPatterns are globs, so they aren't used.
 	conn, err := websocket.Accept(hijacker, request, &websocket.AcceptOptions{
 		Subprotocols:         []string{subprotocol},
-		InsecureSkipVerify:   websocketIsAllowedOrigin(request.Header, opts.websocketAllowedOrigins),
+		InsecureSkipVerify:   allowedOrigin,
 		CompressionMode:      websocketCompressionMode(opts),
 		CompressionThreshold: opts.compressMinBytes,
 	})
@@ -600,6 +609,17 @@ func websocketIsAllowedOrigin(header http.Header, allowedOrigins []string) bool 
 	return slices.ContainsFunc(allowedOrigins, func(allowedOrigin string) bool {
 		return websocketIsOrigin(allowedOrigin) && strings.EqualFold(allowedOrigin, origins[0])
 	})
+}
+
+// websocketIsSecureOrigin reports whether the handshake has no Origin or its
+// Origin uses https. coder checks only the first Origin.
+func websocketIsSecureOrigin(header http.Header) bool {
+	origin := header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	scheme, _, _ := strings.Cut(origin, "://")
+	return strings.EqualFold(scheme, "https")
 }
 
 // websocketIsOrigin reports whether origin is an ASCII scheme://host[:port].
