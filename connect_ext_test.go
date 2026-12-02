@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -4798,4 +4799,47 @@ func compareValues(hdr1 []string, hdr2 []string) bool {
 		}
 	}
 	return true
+}
+
+// TestClientFailedSendSkipsRequest verifies that when a unary or
+// server-streaming request message can't be sent, closing the stream doesn't
+// send the request with an empty body, which the server would handle as an
+// empty message.
+func TestClientFailedSendSkipsRequest(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, opts ...connect.ClientOption) {
+		t.Helper()
+		var requests atomic.Int32
+		mux := http.NewServeMux()
+		mux.Handle(pingv1connect.NewPingServiceHandler(pingServer{}))
+		server := memhttptest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			mux.ServeHTTP(w, r)
+		}))
+		const sendMaxBytes = 1
+		opts = append(opts, connect.WithSendMaxBytes(sendMaxBytes))
+		client := pingv1connect.NewPingServiceClient(server.Client(), server.URL(), opts...)
+		t.Run("unary", func(t *testing.T) {
+			_, err := client.Ping(t.Context(), connect.NewRequest(&pingv1.PingRequest{Text: "too big"}))
+			assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
+			assert.Equal(t, requests.Load(), 0)
+		})
+		t.Run("server_stream", func(t *testing.T) {
+			_, err := client.CountUp(t.Context(), connect.NewRequest(&pingv1.CountUpRequest{Number: 1000}))
+			assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
+			assert.Equal(t, requests.Load(), 0)
+		})
+	}
+	t.Run("connect", func(t *testing.T) {
+		t.Parallel()
+		run(t)
+	})
+	t.Run("grpc", func(t *testing.T) {
+		t.Parallel()
+		run(t, connect.WithGRPC())
+	})
+	t.Run("grpcweb", func(t *testing.T) {
+		t.Parallel()
+		run(t, connect.WithGRPCWeb())
+	})
 }
