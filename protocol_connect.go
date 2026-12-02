@@ -460,6 +460,7 @@ func (cc *connectUnaryClientConn) Peer() Peer {
 
 func (cc *connectUnaryClientConn) Send(msg any) error {
 	if err := cc.marshaler.Marshal(msg); err != nil {
+		cc.duplexCall.failSend(err)
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
@@ -596,6 +597,7 @@ func (cc *connectStreamingClientConn) Peer() Peer {
 
 func (cc *connectStreamingClientConn) Send(msg any) error {
 	if err := cc.marshaler.Marshal(msg); err != nil {
+		cc.duplexCall.failSend(err)
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error

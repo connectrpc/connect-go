@@ -350,6 +350,7 @@ func (cc *grpcClientConn) Peer() Peer {
 
 func (cc *grpcClientConn) Send(msg any) error {
 	if err := cc.marshaler.Marshal(msg); err != nil {
+		cc.duplexCall.failSend(err)
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
