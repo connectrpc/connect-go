@@ -75,15 +75,11 @@ type websocketMessage struct {
 	buffer *bytes.Buffer
 }
 
-func (s *websocketServerStream) Receive(msg any) error {
-	return s.receive(msg)
-}
-
 func (s *websocketServerStream) SendHeaders() error {
 	if err := context.Cause(s.ctx); err != nil {
 		return wrapIfContextError(err)
 	}
-	return s.writeHeader(s.ioCtx, s.info.ResponseHeader())
+	return s.writeHeader(s.ioCtx)
 }
 
 func (s *websocketServerStream) Send(msg any) error {
@@ -95,7 +91,7 @@ func (s *websocketServerStream) Send(msg any) error {
 	if err := websocketMarshalBody(s.ctx, body, s.codec, msg, s.sendMaxBytes); err != nil {
 		return err
 	}
-	if err := s.writeHeader(s.ioCtx, s.info.ResponseHeader()); err != nil {
+	if err := s.writeHeader(s.ioCtx); err != nil {
 		return err
 	}
 	if err := s.write(s.ioCtx, websocketBodyType(s.codec.Name()), body.Bytes()); err != nil {
@@ -104,7 +100,7 @@ func (s *websocketServerStream) Send(msg any) error {
 	return nil
 }
 
-func (s *websocketServerStream) receive(msg any) error {
+func (s *websocketServerStream) Receive(msg any) error {
 	if s.receivedEnd {
 		return io.EOF
 	}
@@ -134,11 +130,11 @@ func (s *websocketServerStream) receive(msg any) error {
 
 // writeHeader sends M with the response headers if it hasn't been sent. A
 // connect- header is left out of M and then fails the RPC.
-func (s *websocketServerStream) writeHeader(ctx context.Context, responseHeader *connect.Header) error {
+func (s *websocketServerStream) writeHeader(ctx context.Context) error {
 	if s.sentHeader {
 		return nil
 	}
-	header, headerErr := websocketResponseMetadata(responseHeader, "header")
+	header, headerErr := websocketResponseMetadata(s.info.ResponseHeader(), "header")
 	buffer := bufferpool.Get()
 	defer bufferpool.Put(buffer)
 	websocketMarshalMetadata(buffer, header)
@@ -193,7 +189,7 @@ func (s *websocketServerStream) finish(ctx context.Context, err error) {
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), websocketCloseTimeout)
 	defer cancel()
-	if headerErr := s.writeHeader(writeCtx, s.info.ResponseHeader()); headerErr != nil {
+	if headerErr := s.writeHeader(writeCtx); headerErr != nil {
 		if !s.sentHeader {
 			_ = s.conn.CloseNow()
 			return
@@ -361,6 +357,7 @@ func (s *websocketServerStream) fail(err error) error {
 }
 
 func newWebSocketHandler(server *connect.Server, spec connect.Spec, opts *options, next http.Handler) http.Handler {
+	codecs := newReadOnlyCodecs(opts.codecs)
 	return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
 		if !websocketIsUpgrade(request) {
 			next.ServeHTTP(responseWriter, request)
@@ -372,12 +369,19 @@ func newWebSocketHandler(server *connect.Server, spec connect.Spec, opts *option
 			http.Error(responseWriter, "WebSocket is not enabled for this procedure", http.StatusBadRequest)
 			return
 		}
-		websocketServe(server, spec, opts, responseWriter, request)
+		websocketServe(server, spec, opts, codecs, responseWriter, request)
 	})
 }
 
-func websocketServe(server *connect.Server, spec connect.Spec, opts *options, responseWriter http.ResponseWriter, request *http.Request) {
-	codec, subprotocol := websocketNegotiateCodec(request.Header, newReadOnlyCodecs(opts.codecs))
+func websocketServe(
+	server *connect.Server,
+	spec connect.Spec,
+	opts *options,
+	codecs readOnlyCodecs,
+	responseWriter http.ResponseWriter,
+	request *http.Request,
+) {
+	codec, subprotocol := websocketNegotiateCodec(request.Header, codecs)
 	if codec == nil {
 		http.Error(responseWriter, "no supported Connect subprotocol offered", http.StatusBadRequest)
 		return
@@ -585,7 +589,7 @@ func websocketResponseMetadata(header *connect.Header, kind string) (http.Header
 			}
 			continue
 		}
-		if _, ok := protocolHeaders[key]; ok || !websocketIsMetadataKey(lowerKey) {
+		if _, ok := protocolHeaders[key]; ok || !isHTTPToken(lowerKey) {
 			continue
 		}
 		for _, value := range values {

@@ -67,6 +67,7 @@ func ClientInfoForContext(ctx context.Context) (*ClientInfo, bool) {
 
 // HTTPMethod is the HTTP method of the dispatched request, "POST" by
 // default, "GET" when [WithHTTPGet] upgrades a side-effect-free unary call.
+// A [WithWebSocket] call reports "GET", the handshake's method.
 func (c *ClientInfo) HTTPMethod() string {
 	request := c.loadRequest()
 	if request == nil {
@@ -368,7 +369,7 @@ func (t *transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 		return nil, state.err
 	}
 	if state.websocket != nil {
-		return newWebSocketClientStream(ctx, spec, state.websocket, info), nil
+		return newWebSocketClientStream(ctx, spec, state.websocket, info, clientInfo), nil
 	}
 	opts, sendCodecName, protocolClient := state.opts, state.sendCodecName, state.client
 	conn := protocolClient.NewConn(ctx, spec, make(http.Header, 8))

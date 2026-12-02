@@ -202,7 +202,7 @@ func (o websocketAllowedHeadersOption) apply(opts *options) {
 	allowedHeaders := make(map[string]struct{}, len(o))
 	for _, name := range o {
 		// A token is ASCII, so ToLower folds only ASCII.
-		if !websocketIsMetadataKey(name) {
+		if !isHTTPToken(name) {
 			continue
 		}
 		allowedHeaders[strings.ToLower(name)] = struct{}{}
@@ -334,7 +334,7 @@ func websocketValidateMetadata(key string, values []string, fromClient bool) *co
 	switch {
 	case key == "":
 		return newWebSocketProtocolError("M message has an empty key")
-	case !websocketIsMetadataKey(key):
+	case !isHTTPToken(key):
 		return newWebSocketProtocolError("M message key %q is not a valid header name", key)
 	case strings.ToLower(key) != key:
 		return newWebSocketProtocolError("M message key %q is not lower-case", key)
@@ -355,14 +355,14 @@ func websocketValidateMetadata(key string, values []string, fromClient bool) *co
 }
 
 func websocketValidateTrailer(key string, values []string) *connect.Error {
-	if !websocketIsMetadataKey(key) {
+	if !isHTTPToken(key) {
 		return newWebSocketProtocolError("S message key %q is not a valid header name", key)
 	}
 	if strings.HasSuffix(strings.ToLower(key), "-bin") {
 		return nil
 	}
 	for _, value := range values {
-		if !websocketIsMetadataValue(websocketTrimMetadataValue(value)) {
+		if !websocketIsMetadataValue(value) {
 			return newWebSocketProtocolError("S message value for key %q is not a valid header value", key)
 		}
 	}
@@ -376,7 +376,7 @@ func websocketIsReservedKey(key string) bool {
 		strings.HasPrefix(key, "connect-")
 }
 
-func websocketIsMetadataKey(key string) bool {
+func isHTTPToken(key string) bool {
 	if key == "" {
 		return false
 	}
@@ -532,6 +532,18 @@ func (c *websocketByteCounter) count(n int) error {
 	return nil
 }
 
+// countRead reads from reader into p and counts the bytes.
+func (c *websocketByteCounter) countRead(reader io.Reader, p []byte) (int, error) {
+	if err := c.count(0); err != nil {
+		return 0, err
+	}
+	n, err := reader.Read(p)
+	if countErr := c.count(n); countErr != nil {
+		return n, countErr
+	}
+	return n, err
+}
+
 type websocketCountingConn struct {
 	net.Conn
 
@@ -539,14 +551,7 @@ type websocketCountingConn struct {
 }
 
 func (c *websocketCountingConn) Read(p []byte) (int, error) {
-	if err := c.counter.count(0); err != nil {
-		return 0, err
-	}
-	n, err := c.Conn.Read(p)
-	if countErr := c.counter.count(n); countErr != nil {
-		return n, countErr
-	}
-	return n, err
+	return c.counter.countRead(c.Conn, p)
 }
 
 type websocketCountingBody struct {
@@ -556,12 +561,5 @@ type websocketCountingBody struct {
 }
 
 func (b *websocketCountingBody) Read(p []byte) (int, error) {
-	if err := b.counter.count(0); err != nil {
-		return 0, err
-	}
-	n, err := b.ReadWriteCloser.Read(p)
-	if countErr := b.counter.count(n); countErr != nil {
-		return n, countErr
-	}
-	return n, err
+	return b.counter.countRead(b.ReadWriteCloser, p)
 }

@@ -105,6 +105,7 @@ func newWebSocketClientStream(
 	spec connect.Spec,
 	config *websocketClientConfig,
 	info *connect.CallInfo,
+	clientInfo *ClientInfo,
 ) *websocketClientStream {
 	info.Spec = spec
 	info.PeerAddr = config.url.Host
@@ -123,6 +124,8 @@ func newWebSocketClientStream(
 		singleResponse: spec.StreamType&connect.StreamTypeServer == 0,
 	}
 	stream.counter.setReadLimit(-1)
+	stream.body.counter = &stream.counter
+	clientInfo.websocketBody = &stream.body
 	return stream
 }
 
@@ -185,12 +188,11 @@ func (s *websocketClientStream) Receive(msg any) error {
 		s.receiveErr = err
 		closeCode := websocketStatusClientError
 		switch {
-		case errors.Is(err, websocket.ErrMessageTooBig), errors.Is(err, errWebSocketCompressedTooBig):
+		case errors.Is(err, errWebSocketCompressedTooBig):
 			closeCode = websocket.StatusMessageTooBig
 		case errors.Is(err, errWebSocketInvalidUTF8):
 			closeCode = websocket.StatusInvalidFramePayloadData
 		}
-		// coder already sent 1009 for its own read limit.
 		s.release(closeCode, websocketCloseReason(err.Error()))
 	}
 	return err
@@ -227,10 +229,6 @@ func (s *websocketClientStream) handshake() (*websocket.Conn, error) {
 		}
 	}
 	subprotocol := websocketSubprotocolPrefix + s.config.codec.Name()
-	if clientInfo, ok := s.info.TransportInfo.(*ClientInfo); ok {
-		s.body.counter = &s.counter
-		clientInfo.websocketBody = &s.body
-	}
 	conn, response, err := websocket.Dial(s.ctx, requestURL.String(), &websocket.DialOptions{
 		HTTPClient:           s.config.httpClient,
 		HTTPHeader:           handshakeHeader,
@@ -361,6 +359,9 @@ func (s *websocketClientStream) receiveEnd(payload []byte) error {
 	}
 	trailer := make(http.Header, len(end.Trailer))
 	for key, values := range end.Trailer {
+		for i, value := range values {
+			values[i] = websocketTrimMetadataValue(value)
+		}
 		if err := websocketValidateTrailer(key, values); err != nil {
 			return err
 		}
@@ -382,7 +383,7 @@ func (s *websocketClientStream) release(closeCode websocket.StatusCode, reason s
 	if s.stopWatching() {
 		conn, _ := s.dial()
 		if errors.Is(s.receiveErr, websocket.ErrMessageTooBig) {
-			// Close would drain the rest of the message with no deadline and
+			// coder already sent 1009. Close would drain the rest of the message with no deadline and
 			// hang on a server that stalls.
 			_ = conn.CloseNow()
 		} else {
@@ -457,11 +458,11 @@ func (t *websocketDoTransport) RoundTrip(request *http.Request) (*http.Response,
 		return nil, err
 	case response == nil:
 		return nil, fmt.Errorf("%w: no response", errWebSocketHTTPClient)
-	case response.StatusCode != http.StatusSwitchingProtocols:
-		return response, nil
 	case response.Request != nil && response.Request.URL.String() != request.URL.String():
 		_ = response.Body.Close()
 		return nil, fmt.Errorf("%w: it followed a redirect to %s", errWebSocketHTTPClient, response.Request.URL.Redacted())
+	case response.StatusCode != http.StatusSwitchingProtocols:
+		return response, nil
 	}
 	if _, ok := response.Body.(io.ReadWriteCloser); !ok {
 		if response.Body != nil {

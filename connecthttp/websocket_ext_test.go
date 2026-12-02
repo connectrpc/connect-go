@@ -1103,11 +1103,14 @@ func TestWebSocketClientRedirect(t *testing.T) {
 	tests := []struct {
 		name     string
 		wrap     bool
+		target   string
 		wantCode connect.Code
 	}{
 		{name: "http_client", wantCode: connect.CodeUnknown},
 		// The wrapped client follows the redirect itself.
 		{name: "wrapped_http_client", wrap: true, wantCode: connect.CodeInternal},
+		// The redirect's target refuses the upgrade.
+		{name: "wrapped_http_client_unauthorized", wrap: true, target: "/unauthorized", wantCode: connect.CodeInternal},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1116,6 +1119,10 @@ func TestWebSocketClientRedirect(t *testing.T) {
 			server := memhttptest.NewServer(t, http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 				if path, ok := strings.CutPrefix(request.URL.Path, "/redirect"); ok {
 					http.Redirect(response, request, path, http.StatusTemporaryRedirect)
+					return
+				}
+				if strings.HasPrefix(request.URL.Path, "/unauthorized") {
+					http.Error(response, "unauthorized", http.StatusUnauthorized)
 					return
 				}
 				conn, err := websocket.Accept(response, request, &websocket.AcceptOptions{Subprotocols: []string{"connectrpc.1+proto"}})
@@ -1131,7 +1138,7 @@ func TestWebSocketClientRedirect(t *testing.T) {
 				httpClient = httpClientFunc(httpClient.Do)
 			}
 			client := pingv1connect.NewPingServiceClient(connect.NewClient(
-				connecthttp.NewTransport(httpClient, server.URL()+"/redirect", connecthttp.WithWebSocket()),
+				connecthttp.NewTransport(httpClient, server.URL()+"/redirect"+test.target, connecthttp.WithWebSocket()),
 			))
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -1139,7 +1146,7 @@ func TestWebSocketClientRedirect(t *testing.T) {
 			info.RequestHeader().Set("Authorization", "Bearer token")
 			_, err := callSum(ctx, client)
 			assert.Equal(t, connect.CodeOf(err), test.wantCode)
-			if test.wrap {
+			if test.wrap && test.target == "" {
 				// The client must not send M to the redirect's target.
 				assert.False(t, <-receivedMetadata)
 			} else {
@@ -1183,6 +1190,32 @@ func TestWebSocketClientAfterEndStream(t *testing.T) {
 	assert.Nil(t, stream.Close())
 	assert.Equal(t, receiveWithin(t, received, "client close"), []websocketFrame{textFrame(`M[["forwarded","a"],["x-forwarded-for","b"],["x-real-ip","c"]]`)})
 	assert.Equal(t, <-closeStatus, websocket.StatusNormalClosure)
+}
+
+func TestWebSocketClientTrailerTrim(t *testing.T) {
+	t.Parallel()
+	server := memhttptest.NewServer(t, http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(response, request, &websocket.AcceptOptions{Subprotocols: []string{"connectrpc.1+proto"}})
+		if err != nil {
+			return
+		}
+		ctx := context.WithoutCancel(request.Context())
+		go func() { _, _ = readFrames(ctx, conn) }()
+		_ = writeFrames(ctx, conn, textFrame("M[]"), textFrame(`S{"metadata":{"x-test":[" a\t"]}}`))
+	}))
+	client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+		&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
+	)))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx, info := connect.NewClientContext(ctx)
+	stream, err := client.CumSum(ctx)
+	assert.Nil(t, err)
+	assert.Nil(t, stream.SendHeaders())
+	_, err = stream.Receive()
+	assert.ErrorIs(t, err, io.EOF)
+	assert.Equal(t, info.ResponseTrailer().Values("X-Test"), []string{"a"})
+	assert.Nil(t, stream.Close())
 }
 
 func TestWebSocketClientHandshake(t *testing.T) {

@@ -1528,7 +1528,7 @@ func connectValidTrailer(trailer http.Header) http.Header {
 			valid = trailer.Clone()
 		}
 		delete(valid, key)
-		if !websocketIsMetadataKey(key) {
+		if !isHTTPToken(key) {
 			continue
 		}
 		for _, value := range values {
@@ -1544,7 +1544,7 @@ func connectValidTrailer(trailer http.Header) http.Header {
 }
 
 func connectValidateTrailer(key string, values []string) *connect.Error {
-	if !websocketIsMetadataKey(key) {
+	if !isHTTPToken(key) {
 		return connect.Errorf(connect.CodeInternal, "protocol error: end of stream trailer %q is not a valid header name", key)
 	}
 	for _, value := range values {
