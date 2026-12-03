@@ -34,7 +34,9 @@ import (
 // The default is [ProtoCopy], a safe deep copy for Protobuf message. Override
 // it with [WithCopyFunc].
 //
-// A CopyFunc must be safe to call from independent goroutines.
+// A CopyFunc must be safe to call from independent goroutines. The receiver
+// of the message sees an error it returns as a [connect.CodeInvalidArgument]
+// error with the original as its cause.
 type CopyFunc func(dst, src any) error
 
 // Option configures a Transport built by [New].

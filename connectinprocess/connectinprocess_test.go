@@ -664,6 +664,60 @@ func TestSendDoesNotRetainMessage(t *testing.T) {
 	})
 }
 
+// TestCopyErrorIsInvalidArgument verifies that a failed copy reaches the
+// receiver as CodeInvalidArgument, as a failed unmarshal does over HTTP.
+func TestCopyErrorIsInvalidArgument(t *testing.T) {
+	t.Parallel()
+	errCopy := errors.New("copy failed")
+	for _, tt := range []struct {
+		name         string
+		failResponse bool
+	}{
+		{name: "request"},
+		{name: "response", failResponse: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			server := connect.NewServer()
+			serverErrs := make(chan error, 1)
+			spec := connect.Spec{Procedure: pingv1connect.PingServiceCumSumProcedure, StreamType: connect.StreamTypeBidi}
+			server.Register(connect.Method{Spec: spec, Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+				err := stream.Receive(&pingv1.CumSumRequest{})
+				serverErrs <- err
+				if err != nil {
+					return err
+				}
+				return stream.Send(&pingv1.CumSumResponse{Sum: 1})
+			}})
+			transport := connectinprocess.New(server, connectinprocess.WithCopyFunc(func(dst, src any) error {
+				if _, isResponse := dst.(*pingv1.CumSumResponse); isResponse == tt.failResponse {
+					return errCopy
+				}
+				return connectinprocess.ProtoCopy(dst, src)
+			}))
+			client := pingv1connect.NewPingServiceClient(connect.NewClient(transport))
+			stream, err := client.CumSum(t.Context())
+			if err != nil {
+				t.Fatalf("CumSum: %v", err)
+			}
+			defer stream.Close()
+			if err := stream.Send(&pingv1.CumSumRequest{Number: 1}); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			got := <-serverErrs
+			if tt.failResponse {
+				if got != nil {
+					t.Fatalf("server Receive: %v", got)
+				}
+				_, got = stream.Receive()
+			}
+			if connect.CodeOf(got) != connect.CodeInvalidArgument || !errors.Is(got, errCopy) {
+				t.Errorf("Receive = %v, want CodeInvalidArgument wrapping the copy error", got)
+			}
+		})
+	}
+}
+
 func TestCopyPanicFailsReceive(t *testing.T) {
 	t.Parallel()
 	spec := connect.Spec{Procedure: "/test.Numbers/Call", StreamType: connect.StreamTypeClient}
