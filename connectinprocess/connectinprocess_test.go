@@ -167,13 +167,14 @@ func TestStreamReceiveAfterEndIsSticky(t *testing.T) {
 	}
 }
 
-// TestServerOutcomeBeforeCancel verifies that once the server has ended the
-// RPC, the stream context ending before the client reads the outcome doesn't
-// hide it: whichever happens first wins. The client releases the stream
-// context itself after reading the end, so Send must report the end too.
-func TestServerOutcomeBeforeCancel(t *testing.T) {
+// TestStreamEndVersusCancel verifies how the end of an RPC and a cancellation
+// interact once the server has returned. As with connecthttp, a cancellation
+// before the client reads the end wins, for both Receive and Send. Once the
+// client has read the end, Send reports io.EOF, even though reading the end
+// releases the stream context.
+func TestStreamEndVersusCancel(t *testing.T) {
 	t.Parallel()
-	run := func(t *testing.T, serverErr error, cancelBeforeReceive bool, check func(t *testing.T, err error)) {
+	run := func(t *testing.T, serverErr error, cancelBeforeReceive bool, check func(t *testing.T, operation string, err error)) {
 		t.Helper()
 		synctest.Test(t, func(t *testing.T) {
 			spec := connect.Spec{Procedure: "/test.Numbers/Ends", StreamType: connect.StreamTypeBidi}
@@ -195,35 +196,48 @@ func TestServerOutcomeBeforeCancel(t *testing.T) {
 			if cancelBeforeReceive {
 				cancel()
 			}
-			check(t, stream.Receive(&pingv1.CumSumResponse{}))
-			if err := stream.Send(&pingv1.CumSumRequest{Number: 1}); !errors.Is(err, io.EOF) {
+			check(t, "Receive", stream.Receive(&pingv1.CumSumResponse{}))
+			err = stream.Send(&pingv1.CumSumRequest{Number: 1})
+			if cancelBeforeReceive {
+				check(t, "Send", err)
+			} else if !errors.Is(err, io.EOF) {
 				t.Errorf("Send after the end = %v, want io.EOF", err)
 			}
 		})
 	}
-	wantServerErr := func(t *testing.T, err error) {
+	wantServerErr := func(t *testing.T, operation string, err error) {
 		t.Helper()
 		if got := connect.CodeOf(err); got != connect.CodeResourceExhausted {
-			t.Errorf("Receive = %v, want the server's %v error", err, connect.CodeResourceExhausted)
+			t.Errorf("%s = %v, want the server's %v error", operation, err, connect.CodeResourceExhausted)
 		}
 	}
-	wantEOF := func(t *testing.T, err error) {
+	wantEOF := func(t *testing.T, operation string, err error) {
 		t.Helper()
 		if !errors.Is(err, io.EOF) {
-			t.Errorf("Receive = %v, want io.EOF", err)
+			t.Errorf("%s = %v, want io.EOF", operation, err)
 		}
 	}
-	t.Run("error_then_cancel", func(t *testing.T) {
+	wantCanceled := func(t *testing.T, operation string, err error) {
+		t.Helper()
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s = %v, want context.Canceled", operation, err)
+		}
+	}
+	t.Run("error", func(t *testing.T) {
 		t.Parallel()
-		run(t, connect.NewError(connect.CodeResourceExhausted, "busy"), true, wantServerErr)
-	})
-	t.Run("clean_end_then_cancel", func(t *testing.T) {
-		t.Parallel()
-		run(t, nil, true, wantEOF)
+		run(t, connect.NewError(connect.CodeResourceExhausted, "busy"), false, wantServerErr)
 	})
 	t.Run("clean_end", func(t *testing.T) {
 		t.Parallel()
 		run(t, nil, false, wantEOF)
+	})
+	t.Run("error_then_cancel", func(t *testing.T) {
+		t.Parallel()
+		run(t, connect.NewError(connect.CodeResourceExhausted, "busy"), true, wantCanceled)
+	})
+	t.Run("clean_end_then_cancel", func(t *testing.T) {
+		t.Parallel()
+		run(t, nil, true, wantCanceled)
 	})
 }
 

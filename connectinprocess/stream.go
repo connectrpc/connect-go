@@ -47,7 +47,7 @@ type streamPair struct {
 	request    pipe
 	response   pipe
 	started    bool
-	endedFirst bool        // the server returned before the stream context ended
+	readEnd    bool        // the client has read the end of the response pipe
 	stopWake   func() bool // releases the context.AfterFunc that wakes waiters
 	headerSent bool
 	serverErr  error
@@ -78,10 +78,6 @@ func (p *streamPair) run() {
 	defer func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		// If the server returned before the context ended, the RPC's outcome
-		// stands, even if the context ends before the client reads it.
-		// Otherwise the cancellation came first and wins.
-		p.endedFirst = p.ctx.Err() == nil
 		if r := recover(); r != nil {
 			p.serverErr = connect.Errorf(connect.CodeInternal, "panic in server: %v", r)
 		}
@@ -109,16 +105,20 @@ func (p *streamPair) flushHeaders() {
 }
 
 // send waits for the receiver to post a dst and copies msg into it. Each time
-// it wakes, it checks, in order: whether the server ended the RPC before the
-// context ended, whether the context has ended, whether the pipe has closed,
-// and whether a dst is posted. It returns io.EOF if the server ended the RPC
-// first or the pipe has closed, and the context error if the context ended
+// it wakes, it checks, in order: whether the client has read the end of the
+// response pipe, whether the context has ended, whether the pipe has closed,
+// and whether a dst is posted. It returns io.EOF if the client has read the
+// end or the pipe has closed, and the context error if the context ended
 // first.
+//
+// Reading the end releases the stream context, so the client's own Send
+// would otherwise report that cancellation instead of the end. Once the
+// client has read the end, the server has returned, so the pipe has closed.
 func (p *streamPair) send(slot *pipe, msg any) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
-		if slot.closed && p.endedFirst {
+		if p.readEnd {
 			return io.EOF
 		}
 		if err := p.ctx.Err(); err != nil {
@@ -150,11 +150,11 @@ func (p *streamPair) send(slot *pipe, msg any) error {
 }
 
 // receive posts dst and waits for a sender to fill it. Each time it wakes, it
-// checks, in order: whether dst was filled, whether the server ended the RPC
-// before the context ended, whether the context has ended, and whether the pipe
-// has closed. It reports whether dst was filled. Otherwise, err is io.EOF if
-// the server ended the RPC first or the pipe has closed, and the context error
-// if the context ended first.
+// checks, in order: whether dst was filled, whether the context has ended,
+// and whether the pipe has closed. It reports whether dst was filled.
+// Otherwise, err is the context error if the context has ended, and io.EOF if
+// the pipe has closed. When the client gets io.EOF from the response pipe, it
+// has read the end, and receive sets readEnd.
 func (p *streamPair) receive(slot *pipe, dst any) (filled bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -165,19 +165,15 @@ func (p *streamPair) receive(slot *pipe, dst any) (filled bool, err error) {
 			slot.filled = false
 			return true, slot.err
 		}
-		// Once the server has ended the RPC, report the end, even if the
-		// context ended afterward. The caller then reports the server's
-		// outcome.
-		if slot.closed && p.endedFirst {
-			slot.dst = nil
-			return false, io.EOF
-		}
 		if err := p.ctx.Err(); err != nil {
 			slot.dst = nil
 			return false, err
 		}
 		if slot.closed {
 			slot.dst = nil
+			if slot == &p.response {
+				p.readEnd = true
+			}
 			return false, io.EOF
 		}
 		slot.cond.Wait()
