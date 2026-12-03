@@ -39,8 +39,7 @@ func newCompressionPool(compressor connect.Compressor) *compressionPool {
 func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readMaxBytes int64) *connect.Error {
 	decompressor, err := c.compressor.Decompress(src)
 	if err != nil {
-		err = asUnexpectedEOF(err)
-		return connect.Errorf(connect.CodeInvalidArgument, "get decompressor: %s", err).WithCause(err)
+		return codecError(connect.CodeInvalidArgument, "get decompressor", err)
 	}
 	defer decompressor.Close()
 	reader := io.Reader(decompressor)
@@ -53,8 +52,7 @@ func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readM
 		if connectErr, ok := asError(err); ok {
 			return connectErr
 		}
-		err = asUnexpectedEOF(err)
-		return connect.Errorf(connect.CodeInvalidArgument, "decompress: %s", err).WithCause(err)
+		return codecError(connect.CodeInvalidArgument, "decompress", err)
 	}
 	if readMaxBytes > 0 && bytesRead > readMaxBytes {
 		return connect.Errorf(connect.CodeResourceExhausted, "message is larger than configured max %d", readMaxBytes)
@@ -65,7 +63,7 @@ func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readM
 func (c *compressionPool) Compress(dst *bytes.Buffer, src *bytes.Buffer) *connect.Error {
 	compressor, err := c.compressor.Compress(dst)
 	if err != nil {
-		return connect.Errorf(connect.CodeUnknown, "get compressor: %s", err).WithCause(err)
+		return codecError(connect.CodeUnknown, "get compressor", err)
 	}
 	defer compressor.Close()
 	if _, err := src.WriteTo(compressor); err != nil {
@@ -73,7 +71,7 @@ func (c *compressionPool) Compress(dst *bytes.Buffer, src *bytes.Buffer) *connec
 		if connectErr, ok := asError(err); ok {
 			return connectErr
 		}
-		return connect.Errorf(connect.CodeInternal, "compress: %s", err).WithCause(err)
+		return codecError(connect.CodeInternal, "compress", err)
 	}
 	return nil
 }

@@ -93,20 +93,17 @@ func isEndOfStream(err error) bool {
 	return errors.Is(err, io.EOF)
 }
 
-// asUnexpectedEOF converts an error from a codec or compressor that matches
-// io.EOF into one that matches io.ErrUnexpectedEOF instead. A codec or
-// compressor that runs out of input mid-message should report
-// io.ErrUnexpectedEOF, but one that reports io.EOF could otherwise make a
-// malformed message look like the clean end of the stream. The error's text
-// is kept. Other errors are returned unchanged.
-func asUnexpectedEOF(err error) error {
-	if !errors.Is(err, io.EOF) {
-		return err
+// codecError returns the error for a failed codec or compressor operation.
+// Its message is op followed by the text of err. Its cause is err, unless err
+// matches io.EOF: then the cause is io.ErrUnexpectedEOF. Only the clean end of
+// a stream may match io.EOF, and a codec or compressor that reports io.EOF
+// would otherwise make a failed message look like the clean end.
+func codecError(code connect.Code, op string, err error) *connect.Error {
+	cause := err
+	if errors.Is(err, io.EOF) {
+		cause = io.ErrUnexpectedEOF
 	}
-	if err == io.EOF { //nolint:errorlint // only io.EOF itself has no other text to keep
-		return io.ErrUnexpectedEOF
-	}
-	return fmt.Errorf("%w: %v", io.ErrUnexpectedEOF, err) //nolint:errorlint // wrapping err would match io.EOF again
+	return connect.Errorf(code, "%s: %s", op, err).WithCause(cause)
 }
 
 // wrapIfUncoded converts an error from a stream into the error its caller

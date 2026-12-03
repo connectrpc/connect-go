@@ -784,9 +784,9 @@ type Codec interface {
 	// UnmarshalRead decodes one message from src into msg. src is bounded to
 	// that message and reports [io.EOF] once the payload is consumed. If the
 	// payload ends before a complete message can be unmarshaled, return an
-	// error that matches [io.ErrUnexpectedEOF], not one that matches io.EOF.
-	// Any other read error from src must be returned directly or wrapped with
-	// %w. The transport drains any unread bytes once it returns.
+	// error that matches [io.ErrUnexpectedEOF]. Any other read error from src
+	// must be returned directly or wrapped with %w. The transport drains any
+	// unread bytes once it returns.
 	UnmarshalRead(ctx context.Context, src io.Reader, msg any) error
 }
 
@@ -826,7 +826,7 @@ type Compressor interface {
 	// the reader exactly once, even if it was not fully consumed, and must not
 	// use it after Close. If src ends before the compressed data is complete,
 	// Decompress or the reader should return an error that matches
-	// [io.ErrUnexpectedEOF], not one that matches io.EOF.
+	// [io.ErrUnexpectedEOF].
 	Decompress(src io.Reader) (io.ReadCloser, error)
 }
 
