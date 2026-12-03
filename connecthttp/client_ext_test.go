@@ -277,6 +277,8 @@ func TestClientStreamCloseUnusedDoesNotDispatch(t *testing.T) {
 	})
 	client := connect.NewClient(connecthttp.NewTransport(httpClient, "http://localhost"))
 	for _, spec := range []connect.Spec{
+		{StreamType: connect.StreamTypeUnary, Procedure: pingv1connect.PingServicePingProcedure},
+		{StreamType: connect.StreamTypeServer, Procedure: pingv1connect.PingServiceCountUpProcedure},
 		{StreamType: connect.StreamTypeClient, Procedure: pingv1connect.PingServiceSumProcedure},
 		{StreamType: connect.StreamTypeBidi, Procedure: pingv1connect.PingServiceCumSumProcedure},
 	} {
@@ -285,6 +287,36 @@ func TestClientStreamCloseUnusedDoesNotDispatch(t *testing.T) {
 		assert.Nil(t, stream.Close())
 	}
 	assert.Equal(t, calls.Load(), 0)
+}
+
+func TestClientServerStreamSendErrorCloses(t *testing.T) {
+	t.Parallel()
+	httpClient := httpClientFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected request")
+	})
+	for name, opts := range map[string][]connecthttp.Option{
+		connect.ProtocolNameConnect: nil,
+		connect.ProtocolNameGRPC:    {connecthttp.WithGRPC()},
+		connect.ProtocolNameGRPCWeb: {connecthttp.WithGRPCWeb()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var closes atomic.Int32
+			client := connect.NewClient(
+				connecthttp.NewTransport(httpClient, "http://localhost", append(opts, connecthttp.WithSendMaxBytes(1))...),
+				func(next connect.ClientFunc) connect.ClientFunc {
+					return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+						stream, err := next(ctx, spec)
+						return &closeCountingClientStream{ClientStream: stream, closes: &closes}, err
+					}
+				},
+			)
+			spec := connect.Spec{StreamType: connect.StreamTypeServer, Procedure: pingv1connect.PingServiceCountUpProcedure}
+			_, err := client.CallServerStream(t.Context(), spec, &pingv1.CountUpRequest{Number: 3})
+			assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
+			assert.Equal(t, closes.Load(), 1)
+		})
+	}
 }
 
 func TestGetNotModified(t *testing.T) {
@@ -1489,6 +1521,17 @@ func (b *resetBody) Close() error {
 		return err
 	}
 	return b.closeErr
+}
+
+type closeCountingClientStream struct {
+	connect.ClientStream
+
+	closes *atomic.Int32
+}
+
+func (s *closeCountingClientStream) Close() error {
+	s.closes.Add(1)
+	return s.ClientStream.Close()
 }
 
 // deadlineContext expires only when expire is called, so a test can make a
