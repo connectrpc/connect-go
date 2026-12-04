@@ -5089,6 +5089,13 @@ func (c eofCodec) MarshalWrite(ctx context.Context, dst io.Writer, msg any) erro
 	return c.BinaryCodec.MarshalWrite(ctx, dst, msg)
 }
 
+func (c eofCodec) MarshalWriteStable(ctx context.Context, dst io.Writer, msg any) error {
+	if c.marshal {
+		return fmt.Errorf("eofCodec: %w", io.EOF)
+	}
+	return c.BinaryCodec.MarshalWriteStable(ctx, dst, msg)
+}
+
 func (c eofCodec) UnmarshalRead(ctx context.Context, src io.Reader, msg any) error {
 	if c.marshal {
 		return c.BinaryCodec.UnmarshalRead(ctx, src, msg)
@@ -5108,11 +5115,13 @@ const (
 
 // eofCompressor is a gzip compressor that reports a failure as an error that
 // matches io.EOF, as a misbehaving compressor might. fail selects where it
-// fails. Otherwise, it delegates to gzip.
+// fails. Otherwise, it delegates to gzip. If coded is set, the reader and
+// writer report a [*connect.Error] whose cause wraps io.EOF.
 type eofCompressor struct {
 	*connectgzip.Compressor
 
-	fail eofFailure
+	fail  eofFailure
+	coded bool
 }
 
 func (c eofCompressor) Compress(dst io.Writer) (io.WriteCloser, error) {
@@ -5120,7 +5129,7 @@ func (c eofCompressor) Compress(dst io.Writer) (io.WriteCloser, error) {
 	case failCompress:
 		return nil, fmt.Errorf("eofCompressor: %w", io.EOF)
 	case failWrite:
-		return eofReadWriter{}, nil
+		return eofReadWriter{coded: c.coded}, nil
 	case failDecompress, failRead:
 	}
 	return c.Compressor.Compress(dst)
@@ -5131,25 +5140,43 @@ func (c eofCompressor) Decompress(src io.Reader) (io.ReadCloser, error) {
 	case failDecompress:
 		return nil, fmt.Errorf("eofCompressor: %w", io.EOF)
 	case failRead:
-		return eofReadWriter{}, nil
+		return eofReadWriter{coded: c.coded}, nil
 	case failCompress, failWrite:
 	}
 	return c.Compressor.Decompress(src)
 }
 
 // eofReadWriter fails every Read and Write with an error that wraps io.EOF.
-type eofReadWriter struct{}
-
-func (eofReadWriter) Read([]byte) (int, error) {
-	return 0, fmt.Errorf("eofReadWriter: %w", io.EOF)
+// If coded is set, the error is a [*connect.Error].
+type eofReadWriter struct {
+	coded bool
 }
 
-func (eofReadWriter) Write([]byte) (int, error) {
-	return 0, fmt.Errorf("eofReadWriter: %w", io.EOF)
+func (rw eofReadWriter) Read([]byte) (int, error) {
+	return 0, rw.err()
+}
+
+func (rw eofReadWriter) Write([]byte) (int, error) {
+	return 0, rw.err()
+}
+
+func (rw eofReadWriter) err() error {
+	err := fmt.Errorf("eofReadWriter: %w", io.EOF)
+	if rw.coded {
+		return connect.NewError(connect.CodeDataLoss, err.Error()).WithCause(err)
+	}
+	return err
 }
 
 func (eofReadWriter) Close() error {
 	return nil
+}
+
+func codedSuffix(coded bool) string {
+	if coded {
+		return "_coded"
+	}
+	return ""
 }
 
 // TestMisbehavingCodecEOF verifies that a codec or compressor that reports
@@ -5265,6 +5292,18 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 			err = stream.Send(&pingv1.CumSumRequest{Number: 1})
 			assertClientError(t, err, connect.CodeInternal, "CumSum Send")
 		})
+		if !isGRPC {
+			// A GET request encodes the message with MarshalWriteStable.
+			t.Run("client_marshal_get", func(t *testing.T) {
+				t.Parallel()
+				client := newClient(t, nil, []connecthttp.Option{
+					connecthttp.WithCodecs(eofCodec{BinaryCodec: connectproto.NewBinaryCodec(), marshal: true}),
+					connecthttp.WithHTTPGet(),
+				})
+				_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+				assertClientError(t, err, connect.CodeInternal, "Ping")
+			})
+		}
 		t.Run("client_decompress", func(t *testing.T) {
 			t.Parallel()
 			client := newClient(t, compressResponses, append(slices.Clone(protocolOpts),
@@ -5273,14 +5312,16 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
 			assertClientError(t, err, connect.CodeInvalidArgument, "Ping")
 		})
-		t.Run("client_decompress_read", func(t *testing.T) {
-			t.Parallel()
-			client := newClient(t, compressResponses, append(slices.Clone(protocolOpts),
-				connecthttp.WithCompressors(eofCompressor{Compressor: connectgzip.New(), fail: failRead}),
-			))
-			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
-			assertClientError(t, err, connect.CodeInvalidArgument, "Ping")
-		})
+		for _, coded := range []bool{false, true} {
+			t.Run("client_decompress_read"+codedSuffix(coded), func(t *testing.T) {
+				t.Parallel()
+				client := newClient(t, compressResponses, append(slices.Clone(protocolOpts),
+					connecthttp.WithCompressors(eofCompressor{Compressor: connectgzip.New(), fail: failRead, coded: coded}),
+				))
+				_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+				assertClientError(t, err, connect.CodeInvalidArgument, "Ping")
+			})
+		}
 		t.Run("client_compress", func(t *testing.T) {
 			t.Parallel()
 			client := newClient(t, nil, compressRequests(protocolOpts,
@@ -5289,14 +5330,16 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
 			assertClientError(t, err, connect.CodeUnknown, "Ping")
 		})
-		t.Run("client_compress_write", func(t *testing.T) {
-			t.Parallel()
-			client := newClient(t, nil, compressRequests(protocolOpts,
-				eofCompressor{Compressor: connectgzip.New(), fail: failWrite},
-			))
-			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
-			assertClientError(t, err, connect.CodeInternal, "Ping")
-		})
+		for _, coded := range []bool{false, true} {
+			t.Run("client_compress_write"+codedSuffix(coded), func(t *testing.T) {
+				t.Parallel()
+				client := newClient(t, nil, compressRequests(protocolOpts,
+					eofCompressor{Compressor: connectgzip.New(), fail: failWrite, coded: coded},
+				))
+				_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+				assertClientError(t, err, connect.CodeInternal, "Ping")
+			})
+		}
 		t.Run("server_unmarshal", func(t *testing.T) {
 			t.Parallel()
 			client := newClient(t,
@@ -5331,40 +5374,44 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
 			assertServerError(t, err, connect.CodeInvalidArgument, "Ping")
 		})
-		t.Run("server_decompress_read", func(t *testing.T) {
-			t.Parallel()
-			client := newClient(t,
-				[]connecthttp.Option{connecthttp.WithCompressors(eofCompressor{Compressor: connectgzip.New(), fail: failRead})},
-				append(slices.Clone(protocolOpts), connecthttp.WithSendGzip(), connecthttp.WithCompressMinBytes(1)),
-			)
-			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
-			assertServerError(t, err, connect.CodeInvalidArgument, "Ping")
-		})
-		t.Run("server_compress_write", func(t *testing.T) {
-			t.Parallel()
-			client := newClient(t,
-				[]connecthttp.Option{
-					connecthttp.WithCompressors(eofCompressor{Compressor: connectgzip.New(), fail: failWrite}),
-					connecthttp.WithCompressMinBytes(1),
-				},
-				protocolOpts,
-			)
-			wantCode := connect.CodeInternal
-			if protocol == "grpcweb" {
-				// gRPC-Web compresses the trailers too, so the server can't
-				// send its error, and the client reports the missing status.
-				wantCode = connect.CodeUnknown
-			}
-			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
-			assertServerError(t, err, wantCode, "Ping")
-			stream, err := client.CountUp(t.Context(), &pingv1.CountUpRequest{Number: 1})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer stream.Close()
-			_, err = stream.Receive()
-			assertServerError(t, err, wantCode, "CountUp Receive")
-		})
+		for _, coded := range []bool{false, true} {
+			t.Run("server_decompress_read"+codedSuffix(coded), func(t *testing.T) {
+				t.Parallel()
+				client := newClient(t,
+					[]connecthttp.Option{connecthttp.WithCompressors(eofCompressor{Compressor: connectgzip.New(), fail: failRead, coded: coded})},
+					append(slices.Clone(protocolOpts), connecthttp.WithSendGzip(), connecthttp.WithCompressMinBytes(1)),
+				)
+				_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+				assertServerError(t, err, connect.CodeInvalidArgument, "Ping")
+			})
+		}
+		for _, coded := range []bool{false, true} {
+			t.Run("server_compress_write"+codedSuffix(coded), func(t *testing.T) {
+				t.Parallel()
+				client := newClient(t,
+					[]connecthttp.Option{
+						connecthttp.WithCompressors(eofCompressor{Compressor: connectgzip.New(), fail: failWrite, coded: coded}),
+						connecthttp.WithCompressMinBytes(1),
+					},
+					protocolOpts,
+				)
+				wantCode := connect.CodeInternal
+				if protocol == "grpcweb" {
+					// gRPC-Web compresses the trailers too, so the server can't
+					// send its error, and the client reports the missing status.
+					wantCode = connect.CodeUnknown
+				}
+				_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+				assertServerError(t, err, wantCode, "Ping")
+				stream, err := client.CountUp(t.Context(), &pingv1.CountUpRequest{Number: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stream.Close()
+				_, err = stream.Receive()
+				assertServerError(t, err, wantCode, "CountUp Receive")
+			})
+		}
 	}
 	t.Run("connect", func(t *testing.T) {
 		t.Parallel()

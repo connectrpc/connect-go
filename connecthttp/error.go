@@ -86,13 +86,6 @@ func asError(err error) (*connect.Error, bool) {
 	return connectErr, ok && connectErr != nil // Protect against typed nils (*connect.Error)(nil).
 }
 
-// isEndOfStream reports whether err is the clean end of a stream: io.EOF,
-// possibly wrapped, such as errSpecialEnvelope. Only a clean end may match
-// io.EOF: an incomplete message is reported as io.ErrUnexpectedEOF.
-func isEndOfStream(err error) bool {
-	return errors.Is(err, io.EOF)
-}
-
 // codecError returns the error for a failed codec or compressor operation.
 // Its message is op followed by the text of err. Its cause is err, unless err
 // matches io.EOF: then the cause is io.ErrUnexpectedEOF. Only the clean end of
@@ -115,7 +108,7 @@ func wrapIfUncoded(err error) error {
 	if err == nil {
 		return nil
 	}
-	if isEndOfStream(err) {
+	if errors.Is(err, io.EOF) {
 		return io.EOF
 	}
 	maybeCodedErr := wrapIfContextError(err)

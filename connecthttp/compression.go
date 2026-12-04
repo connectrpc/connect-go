@@ -16,6 +16,7 @@ package connecthttp
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math"
 	"strings"
@@ -49,7 +50,8 @@ func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readM
 	bytesRead, err := dst.ReadFrom(reader)
 	if err != nil {
 		err = wrapIfContextError(err)
-		if connectErr, ok := asError(err); ok {
+		// Return coded errors as is, unless they match io.EOF.
+		if connectErr, ok := asError(err); ok && !errors.Is(connectErr, io.EOF) {
 			return connectErr
 		}
 		return codecError(connect.CodeInvalidArgument, "decompress", err)
@@ -68,7 +70,8 @@ func (c *compressionPool) Compress(dst *bytes.Buffer, src *bytes.Buffer) *connec
 	defer compressor.Close()
 	if _, err := src.WriteTo(compressor); err != nil {
 		err = wrapIfContextError(err)
-		if connectErr, ok := asError(err); ok {
+		// Return coded errors as is, unless they match io.EOF.
+		if connectErr, ok := asError(err); ok && !errors.Is(connectErr, io.EOF) {
 			return connectErr
 		}
 		return codecError(connect.CodeInternal, "compress", err)
