@@ -1499,3 +1499,77 @@ func TestCallInfoSpec(t *testing.T) {
 		t.Errorf("server Spec.Procedure = %q, want %q", got, want)
 	}
 }
+
+// assertEndOfStream checks that err reports the clean end of a stream as
+// connect-go streams do: io.EOF itself, not an error that wraps it.
+func assertEndOfStream(t *testing.T, err error, operation string) {
+	t.Helper()
+	if err != io.EOF { //nolint:errorlint // must not be wrapped
+		t.Errorf("%s = %v, want io.EOF itself", operation, err)
+	}
+}
+
+// TestStreamEndOfStream verifies that both sides of a stream report its clean
+// end the same way, as connecthttp does.
+func TestStreamEndOfStream(t *testing.T) {
+	t.Parallel()
+	spec := connect.Spec{Procedure: "/test.Numbers/Drain", StreamType: connect.StreamTypeBidi}
+	serverReceiveErr := make(chan error, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{Spec: spec, Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		var err error
+		for err == nil {
+			err = stream.Receive(&pingv1.CumSumRequest{})
+		}
+		serverReceiveErr <- err
+		return nil
+	}})
+	stream, err := connect.NewClient(connectinprocess.New(server)).CallClientStream(t.Context(), spec)
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	defer stream.Close()
+	if err := stream.Send(&pingv1.CumSumRequest{Number: 1}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("CloseSend: %v", err)
+	}
+	assertEndOfStream(t, stream.Receive(&pingv1.CumSumResponse{}), "client Receive")
+	assertEndOfStream(t, <-serverReceiveErr, "server Receive")
+}
+
+// TestMisbehavingCopyFuncEOF verifies that a CopyFunc that reports io.EOF for
+// a message it can't copy doesn't make the message look like the clean end of
+// the stream, on either side.
+func TestMisbehavingCopyFuncEOF(t *testing.T) {
+	t.Parallel()
+	spec := connect.Spec{Procedure: "/test.Numbers/CopyFails", StreamType: connect.StreamTypeBidi}
+	serverReceiveErr := make(chan error, 1)
+	server := connect.NewServer()
+	server.Register(connect.Method{Spec: spec, Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		serverReceiveErr <- stream.Receive(&pingv1.CumSumRequest{})
+		// The copy into the client's message fails too.
+		_ = stream.Send(&pingv1.CumSumResponse{Sum: 1})
+		return nil
+	}})
+	transport := connectinprocess.New(server, connectinprocess.WithCopyFunc(func(any, any) error {
+		return fmt.Errorf("copy: %w", io.EOF)
+	}))
+	stream, err := connect.NewClient(transport).CallClientStream(t.Context(), spec)
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	defer stream.Close()
+	if err := stream.Send(&pingv1.CumSumRequest{Number: 1}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assertCopyError := func(err error, operation string) {
+		t.Helper()
+		if errors.Is(err, io.EOF) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("%s = %v, want an error that matches io.ErrUnexpectedEOF and not io.EOF", operation, err)
+		}
+	}
+	assertCopyError(<-serverReceiveErr, "server Receive")
+	assertCopyError(stream.Receive(&pingv1.CumSumResponse{}), "client Receive")
+}
