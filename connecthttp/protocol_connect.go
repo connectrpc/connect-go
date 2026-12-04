@@ -96,7 +96,6 @@ func (*protocolConnect) NewHandler(params *protocolHandlerParams) protocolHandle
 func (*protocolConnect) NewClient(params *protocolClientParams) (protocolClient, error) {
 	return &connectClient{
 		protocolClientParams: *params,
-		peer:                 newPeerForURL(params.URL, connect.ProtocolNameConnect),
 	}, nil
 }
 
@@ -128,16 +127,17 @@ func (*connectHandler) SetTimeout(request *http.Request) (context.Context, conte
 	if len(timeout) > 10 {
 		return nil, nil, connect.Errorf(connect.CodeInvalidArgument, "parse timeout: %q has >10 digits", timeout)
 	}
-	theDuration := 0
+	// Ten digits overflow a 32-bit int, so accumulate in an int64.
+	var millis int64
 	for _, v := range timeout {
 		if v < '0' || v > '9' {
 			return nil, nil, connect.Errorf(connect.CodeInvalidArgument, "parse timeout: %q has non-digit characters", timeout)
 		}
-		theDuration = theDuration*10 + int(v-'0')
+		millis = millis*10 + int64(v-'0')
 	}
 	ctx, cancel := context.WithTimeout(
 		request.Context(),
-		time.Duration(theDuration)*time.Millisecond,
+		time.Duration(millis)*time.Millisecond,
 	)
 	return ctx, cancel, nil
 }
@@ -325,12 +325,6 @@ func (h *connectHandler) NewConn(
 
 type connectClient struct {
 	protocolClientParams
-
-	peer peer
-}
-
-func (c *connectClient) Peer() peer {
-	return c.peer
 }
 
 func (c *connectClient) WriteRequestHeader(streamType connect.StreamType, header http.Header) {
@@ -381,8 +375,6 @@ func (c *connectClient) NewConn(
 	var conn streamingClientConn
 	if spec.StreamType == connect.StreamTypeUnary {
 		unaryConn := &connectUnaryClientConn{
-			spec:             spec,
-			peer:             c.Peer(),
 			info:             info,
 			duplexCall:       duplexCall,
 			compressionPools: c.CompressionPools,
@@ -422,8 +414,6 @@ func (c *connectClient) NewConn(
 		duplexCall.SetValidateResponse(unaryConn.validateResponse)
 	} else {
 		streamingConn := &connectStreamingClientConn{
-			spec:             spec,
-			peer:             c.Peer(),
 			info:             info,
 			duplexCall:       duplexCall,
 			compressionPools: c.CompressionPools,
@@ -454,12 +444,10 @@ func (c *connectClient) NewConn(
 		conn = streamingConn
 		duplexCall.SetValidateResponse(streamingConn.validateResponse)
 	}
-	return wrapClientConnWithCodedErrors(conn)
+	return conn
 }
 
 type connectUnaryClientConn struct {
-	spec             connect.Spec
-	peer             peer
 	info             *connect.CallInfo
 	duplexCall       *duplexHTTPCall
 	compressionPools readOnlyCompressionPools
@@ -467,14 +455,6 @@ type connectUnaryClientConn struct {
 	unmarshaler      connectUnaryUnmarshaler
 	responseHeader   http.Header
 	responseTrailer  http.Header
-}
-
-func (cc *connectUnaryClientConn) Spec() connect.Spec {
-	return cc.spec
-}
-
-func (cc *connectUnaryClientConn) Peer() peer {
-	return cc.peer
 }
 
 func (cc *connectUnaryClientConn) Send(msg any) error {
@@ -596,8 +576,6 @@ func (cc *connectUnaryClientConn) unmarshalResponseError(response *http.Response
 }
 
 type connectStreamingClientConn struct {
-	spec             connect.Spec
-	peer             peer
 	info             *connect.CallInfo
 	duplexCall       *duplexHTTPCall
 	compressionPools readOnlyCompressionPools
@@ -606,14 +584,6 @@ type connectStreamingClientConn struct {
 	unmarshaler      connectStreamingUnmarshaler
 	responseHeader   http.Header
 	responseTrailer  http.Header
-}
-
-func (cc *connectStreamingClientConn) Spec() connect.Spec {
-	return cc.spec
-}
-
-func (cc *connectStreamingClientConn) Peer() peer {
-	return cc.peer
 }
 
 func (cc *connectStreamingClientConn) Send(msg any) error {
@@ -695,7 +665,7 @@ func (cc *connectStreamingClientConn) validateResponse(response *http.Response) 
 	}
 	if err := connectValidateStreamResponseContentType(
 		cc.codec.Name(),
-		cc.spec.StreamType,
+		cc.duplexCall.streamType,
 		getHeaderCanonical(response.Header, headerContentType),
 	); err != nil {
 		return err
@@ -986,9 +956,6 @@ func (m *connectUnaryMarshaler) recordStats(size, compressedSize int) {
 }
 
 func (m *connectUnaryMarshaler) Marshal(message any) *connect.Error {
-	if message == nil {
-		return m.write(nil)
-	}
 	uncompressed := bufferpool.Get()
 	if err := m.codec.MarshalWrite(m.ctx, uncompressed, message); err != nil {
 		return connect.Errorf(connect.CodeInternal, "marshal message: %s", err).WithCause(err)
@@ -1065,11 +1032,8 @@ func (m *connectUnaryRequestMarshaler) Marshal(message any) *connect.Error {
 
 func (m *connectUnaryRequestMarshaler) marshalWithGet(message any) *connect.Error {
 	var buffer bytes.Buffer
-	var err error
-	if message != nil {
-		if err = m.stableCodec.MarshalWriteStable(context.Background(), &buffer, message); err != nil {
-			return connect.Errorf(connect.CodeInternal, "marshal message stable: %s", err).WithCause(err)
-		}
+	if err := m.stableCodec.MarshalWriteStable(context.Background(), &buffer, message); err != nil {
+		return connect.Errorf(connect.CodeInternal, "marshal message stable: %s", err).WithCause(err)
 	}
 	isTooBig := m.sendMaxBytes > 0 && buffer.Len() > m.sendMaxBytes
 	if isTooBig && m.compressionPool == nil {

@@ -99,6 +99,25 @@ func TestDecompressBoundsOversizedRead(t *testing.T) {
 	assert.True(t, bomb.n <= readMaxBytes+1, assert.Sprintf("read %d decompressed bytes", bomb.n))
 }
 
+func TestCompressReportsCloseError(t *testing.T) {
+	t.Parallel()
+	pool := newCompressionPool(closeErrorCompressor{})
+	err := pool.Compress(&bytes.Buffer{}, bytes.NewBufferString("message"))
+	assert.Equal(t, connect.CodeOf(err), connect.CodeInternal)
+}
+
+// closeErrorCompressor is a test [connect.Compressor] whose writers fail to
+// flush on Close.
+type closeErrorCompressor struct{ identityCompressor }
+
+func (closeErrorCompressor) Compress(io.Writer) (io.WriteCloser, error) {
+	return closeErrorWriter{io.Discard}, nil
+}
+
+type closeErrorWriter struct{ io.Writer }
+
+func (closeErrorWriter) Close() error { return errors.New("flush failed") }
+
 // stubDecompressor is a test [connect.Compressor] whose Decompress returns
 // reader regardless of the source.
 type stubDecompressor struct{ reader io.Reader }

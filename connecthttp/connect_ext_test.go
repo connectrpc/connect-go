@@ -2737,6 +2737,7 @@ func TestClientFailedSendSkipsRequest(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			assert.Nil(t, stream.SendHeaders())
 			err = stream.Send(&pingv1.CountUpRequest{Number: 1000})
 			assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
 			assert.Nil(t, stream.CloseSend())
@@ -4232,6 +4233,9 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 				}
 				count++
 			}
+			// Receive after the end returns the end again without re-reading trailers.
+			_, err = stream.Receive()
+			assert.ErrorIs(t, err, io.EOF)
 			assert.Nil(t, stream.Close())
 			assert.Equal(t, count, 3)
 
@@ -4307,6 +4311,8 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 			assert.Equal(t, msg2.GetNumber(), int64(2))
 			_, err = stream.Receive()
 			assert.NotNil(t, err)
+			_, repeatErr := stream.Receive()
+			assert.Equal(t, repeatErr.Error(), err.Error())
 			assert.Nil(t, stream.Close())
 
 			assert.True(t, compareValues(callInfo.ResponseTrailer().Values("x-error-trailer"), []string{"error-after-streaming"}))
