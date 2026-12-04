@@ -67,8 +67,8 @@ func (c *compressionPool) Compress(dst *bytes.Buffer, src *bytes.Buffer) *connec
 	if err != nil {
 		return codecError(connect.CodeUnknown, "get compressor", err)
 	}
-	defer compressor.Close()
-	if _, err := src.WriteTo(compressor); err != nil {
+	_, err = src.WriteTo(compressor)
+	if err := errors.Join(err, compressor.Close()); err != nil {
 		err = wrapIfContextError(err)
 		// Return coded errors as is, unless they match io.EOF.
 		if connectErr, ok := asError(err); ok && !errors.Is(connectErr, io.EOF) {

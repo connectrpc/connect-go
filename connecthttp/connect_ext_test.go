@@ -2830,6 +2830,43 @@ func TestServerStreamSendHeaders(t *testing.T) {
 	})
 }
 
+// TestUnaryHandlerSendsNoResponse verifies that a unary handler returning nil
+// without sending a response is reported to the client on every protocol.
+func TestUnaryHandlerSendsNoResponse(t *testing.T) {
+	t.Parallel()
+	spec := connect.Spec{
+		Procedure:        pingv1connect.PingServicePingProcedure,
+		StreamType:       connect.StreamTypeUnary,
+		IdempotencyLevel: connect.IdempotencyNoSideEffects,
+	}
+	srv := connect.NewServer()
+	srv.Register(connect.Method{Spec: spec, Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		return stream.Receive(&pingv1.PingRequest{})
+	}})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	server := memhttptest.NewServer(t, mux)
+	for _, tt := range []struct {
+		name string
+		opts []connecthttp.Option
+	}{
+		{name: "connect"},
+		{name: "connect_gzip", opts: []connecthttp.Option{connecthttp.WithSendGzip()}},
+		{name: "connect_get", opts: []connecthttp.Option{connecthttp.WithHTTPGet()}},
+		{name: "grpc", opts: []connecthttp.Option{connecthttp.WithGRPC()}},
+		{name: "grpc_gzip", opts: []connecthttp.Option{connecthttp.WithGRPC(), connecthttp.WithSendGzip()}},
+		{name: "grpcweb", opts: []connecthttp.Option{connecthttp.WithGRPCWeb()}},
+		{name: "grpcweb_gzip", opts: []connecthttp.Option{connecthttp.WithGRPCWeb(), connecthttp.WithSendGzip()}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), tt.opts...)))
+			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
+			assert.Equal(t, connect.CodeOf(err), connect.CodeUnimplemented, assert.Sprintf("Ping = %v", err))
+		})
+	}
+}
+
 func TestBidiStreamServerSendsFirstMessage(t *testing.T) {
 	t.Parallel()
 	run := func(t *testing.T, opts ...connecthttp.Option) {
