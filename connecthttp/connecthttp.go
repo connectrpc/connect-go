@@ -352,6 +352,7 @@ type clientState struct {
 	opts          *options
 	sendCodecName string
 	client        protocolClient
+	url           *url.URL
 	websocket     *websocketClientConfig
 	err           error
 }
@@ -373,10 +374,9 @@ func (t *transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	}
 	opts, sendCodecName, protocolClient := state.opts, state.sendCodecName, state.client
 	conn := protocolClient.NewConn(ctx, spec, make(http.Header, 8))
-	peer := conn.Peer()
 	info.Spec = spec
-	info.PeerAddr = peer.Addr
-	info.Protocol = peer.Protocol
+	info.PeerAddr = state.url.Host
+	info.Protocol = opts.protocol
 	info.Codec = sendCodecName
 	info.RequestEncoding = encodingOrIdentity(opts.sendCompressor)
 	conn.onRequestSend(func(request *http.Request) {
@@ -426,17 +426,17 @@ func (t *transport) newClientState(spec connect.Spec) *clientState {
 	if t.baseURLErr != nil {
 		return &clientState{err: connect.Errorf(connect.CodeUnavailable, "invalid base URL: %v", t.baseURLErr)}
 	}
+	procedureURL := *t.baseURLPtr
+	procedureURL.Path = joinURLPath(t.baseURLPtr.Path, spec.Procedure)
 	if opts.websocket && (opts.protocol == "" || opts.protocol == connect.ProtocolNameConnect) && spec.StreamType&connect.StreamTypeClient != 0 {
-		procedureURL := *t.baseURLPtr
-		procedureURL.Path = joinURLPath(t.baseURLPtr.Path, spec.Procedure)
 		config := newWebSocketClientConfig(t.httpClient, procedureURL, opts.codecs[codecIndex], opts)
 		return &clientState{websocket: config}
 	}
-	client, err := t.newProtocolClient(spec, opts)
+	client, err := t.newProtocolClient(opts, &procedureURL)
 	if err != nil {
 		return &clientState{err: err}
 	}
-	return &clientState{opts: opts, sendCodecName: sendCodecName, client: client}
+	return &clientState{opts: opts, sendCodecName: sendCodecName, client: client, url: &procedureURL}
 }
 
 // options holds the resolved options for a transport ([NewTransport]) or server
