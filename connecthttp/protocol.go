@@ -133,9 +133,6 @@ type protocolClientParams struct {
 // Client is the client side of a protocol. HTTP clients typically use a single
 // protocol, codec, and compressor to send requests.
 type protocolClient interface {
-	// peer describes the server for the RPC.
-	Peer() peer
-
 	// WriteRequestHeader writes any protocol-specific request headers.
 	WriteRequestHeader(connect.StreamType, http.Header)
 
@@ -151,8 +148,6 @@ type protocolClient interface {
 // streamingClientConn is the client's view of a bidirectional message exchange,
 // plus a method for registering a hook when the HTTP request is actually sent.
 type streamingClientConn interface {
-	Spec() connect.Spec
-	Peer() peer
 	Send(any) error
 	RequestHeader() http.Header
 	CloseRequest() error
@@ -197,40 +192,6 @@ func (hc *errorTranslatingHandlerConnCloser) getHTTPMethod() string {
 	return http.MethodPost
 }
 
-// errorTranslatingClientConn wraps a StreamingClientConn to make sure that we always
-// return coded errors from clients.
-//
-// It's used in protocol implementations.
-type errorTranslatingClientConn struct {
-	streamingClientConn
-
-	fromWire func(error) error
-}
-
-func (cc *errorTranslatingClientConn) Send(msg any) error {
-	return cc.fromWire(cc.streamingClientConn.Send(msg))
-}
-
-func (cc *errorTranslatingClientConn) Receive(msg any) error {
-	return cc.fromWire(cc.streamingClientConn.Receive(msg))
-}
-
-func (cc *errorTranslatingClientConn) CloseRequest() error {
-	return cc.fromWire(cc.streamingClientConn.CloseRequest())
-}
-
-func (cc *errorTranslatingClientConn) CloseResponse() error {
-	return cc.fromWire(cc.streamingClientConn.CloseResponse())
-}
-
-func (cc *errorTranslatingClientConn) onRequestSend(fn func(*http.Request)) {
-	cc.streamingClientConn.onRequestSend(fn)
-}
-
-func (cc *errorTranslatingClientConn) onResponseReceive(fn func(*http.Response)) {
-	cc.streamingClientConn.onResponseReceive(fn)
-}
-
 // wrapHandlerConnWithCodedErrors ensures that we (1) scrub handler errors
 // before writing them to the network, and (2) return *Errors from all
 // exported APIs.
@@ -239,15 +200,6 @@ func wrapHandlerConnWithCodedErrors(conn handlerConnCloser) handlerConnCloser {
 		handlerConnCloser: conn,
 		toWire:            scrubHandlerError,
 		fromWire:          wrapIfUncoded,
-	}
-}
-
-// wrapClientConnWithCodedErrors ensures that we always return *Errors from
-// public APIs.
-func wrapClientConnWithCodedErrors(conn streamingClientConn) streamingClientConn {
-	return &errorTranslatingClientConn{
-		streamingClientConn: conn,
-		fromWire:            wrapIfUncoded,
 	}
 }
 
@@ -401,22 +353,30 @@ func canonicalizeContentType(contentType string) string {
 }
 
 func canonicalizeContentTypeSlow(contentType string) string {
+	// A malformed Content-Type is returned unchanged so that it matches no
+	// protocol and is rejected.
 	base, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return contentType
 	}
-	// According to RFC 9110 Section 8.3.2, the charset parameter value should be treated as case-insensitive.
-	// Connect payloads are always UTF-8, so a utf-8 charset is dropped to canonicalize to the bare
-	// content type; any other charset is retained (and rejected during codec negotiation).
-	// ref.) https://httpwg.org/specs/rfc9110.html#rfc.section.8.3.2
-	if charset, ok := params["charset"]; ok {
-		if strings.ToLower(charset) == "utf-8" {
-			delete(params, "charset")
-		} else {
-			params["charset"] = strings.ToLower(charset)
-		}
+	// Parameters are ignored, except that JSON payloads must be UTF-8. A JSON
+	// charset other than utf-8 is kept so that it matches no codec. Charset
+	// values are case-insensitive (RFC 9110 Section 8.3.2).
+	charset, ok := params["charset"]
+	if !ok || !isJSONMediaType(base) {
+		return base
 	}
-	return mime.FormatMediaType(base, params)
+	charset = strings.ToLower(charset)
+	if charset == "utf-8" {
+		return base
+	}
+	return mime.FormatMediaType(base, map[string]string{"charset": charset})
+}
+
+// isJSONMediaType reports whether base names the JSON codec, either directly
+// (application/json) or as a structured syntax suffix (application/connect+json).
+func isJSONMediaType(base string) bool {
+	return base == connectUnaryContentTypeJSON || strings.HasSuffix(base, "+"+connect.CodecNameJSON)
 }
 
 func httpToCode(httpCode int) connect.Code {

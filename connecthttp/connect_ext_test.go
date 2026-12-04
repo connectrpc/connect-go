@@ -37,6 +37,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -2736,6 +2737,7 @@ func TestClientFailedSendSkipsRequest(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			assert.Nil(t, stream.SendHeaders())
 			err = stream.Send(&pingv1.CountUpRequest{Number: 1000})
 			assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
 			assert.Nil(t, stream.CloseSend())
@@ -3938,6 +3940,44 @@ func TestClientDisconnect(t *testing.T) {
 	})
 }
 
+func TestClientDisconnectBeforeCancel(t *testing.T) {
+	t.Parallel()
+	for _, contentType := range []string{
+		"application/connect+proto",
+		"application/grpc",
+		"application/grpc-web+proto",
+	} {
+		t.Run(contentType, func(t *testing.T) {
+			t.Parallel()
+			var handlerReceiveErr error
+			pingServer := &pluggablePingServer{
+				sum: func(_ context.Context, stream pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
+					_, handlerReceiveErr = stream.Receive()
+					return &pingv1.SumResponse{}, nil
+				},
+			}
+			mux := http.NewServeMux()
+			srv := connect.NewServer()
+			pingv1connect.RegisterPingServiceHandler(srv, pingServer)
+			connecthttp.Mount(mux, srv)
+			body := io.MultiReader(
+				bytes.NewReader([]byte{0, 0}),
+				iotest.ErrReader(errors.New("client disconnected")),
+			)
+			request := httptest.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				pingv1connect.PingServiceSumProcedure,
+				body,
+			)
+			request.ProtoMajor, request.ProtoMinor = 2, 0
+			request.Header.Set("Content-Type", contentType)
+			mux.ServeHTTP(httptest.NewRecorder(), request)
+			assert.Equal(t, connect.CodeOf(handlerReceiveErr), connect.CodeCanceled)
+		})
+	}
+}
+
 // TestBlankImportCodeGeneration tests that services.connect.go is generated with
 // blank import statements to services.pb.go so that the service's Descriptor is
 // available in the global proto registry.
@@ -4193,6 +4233,9 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 				}
 				count++
 			}
+			// Receive after the end returns the end again without re-reading trailers.
+			_, err = stream.Receive()
+			assert.ErrorIs(t, err, io.EOF)
 			assert.Nil(t, stream.Close())
 			assert.Equal(t, count, 3)
 
@@ -4268,6 +4311,8 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 			assert.Equal(t, msg2.GetNumber(), int64(2))
 			_, err = stream.Receive()
 			assert.NotNil(t, err)
+			_, repeatErr := stream.Receive()
+			assert.Equal(t, repeatErr.Error(), err.Error())
 			assert.Nil(t, stream.Close())
 
 			assert.True(t, compareValues(callInfo.ResponseTrailer().Values("x-error-trailer"), []string{"error-after-streaming"}))

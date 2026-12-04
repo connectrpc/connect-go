@@ -16,7 +16,6 @@ package connecthttp
 
 import (
 	"net/http"
-	"net/url"
 
 	"connectrpc.com/connect/v2"
 )
@@ -74,13 +73,6 @@ type streamingHandlerConn interface {
 type peer struct {
 	Addr     string
 	Protocol string
-}
-
-func newPeerForURL(url *url.URL, protocol string) peer {
-	return peer{
-		Addr:     url.Host,
-		Protocol: protocol,
-	}
 }
 
 // handlerConnCloser extends streamingHandlerConn with a method for handlers to
