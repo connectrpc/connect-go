@@ -961,7 +961,7 @@ func (m *connectUnaryMarshaler) recordStats(size, compressedSize int) {
 func (m *connectUnaryMarshaler) Marshal(message any) *connect.Error {
 	uncompressed := bufferpool.Get()
 	if err := m.codec.MarshalWrite(m.ctx, uncompressed, message); err != nil {
-		return connect.Errorf(connect.CodeInternal, "marshal message: %s", err).WithCause(err)
+		return codecError(connect.CodeInternal, "marshal message", err)
 	}
 	defer bufferpool.Put(uncompressed)
 	if uncompressed.Len() < m.compressMinBytes || m.compressionPool == nil {
@@ -1036,7 +1036,7 @@ func (m *connectUnaryRequestMarshaler) Marshal(message any) *connect.Error {
 func (m *connectUnaryRequestMarshaler) marshalWithGet(message any) *connect.Error {
 	var buffer bytes.Buffer
 	if err := m.stableCodec.MarshalWriteStable(context.Background(), &buffer, message); err != nil {
-		return connect.Errorf(connect.CodeInternal, "marshal message stable: %s", err).WithCause(err)
+		return codecError(connect.CodeInternal, "marshal message stable", err)
 	}
 	isTooBig := m.sendMaxBytes > 0 && buffer.Len() > m.sendMaxBytes
 	if isTooBig && m.compressionPool == nil {
@@ -1144,7 +1144,8 @@ func (u *connectUnaryUnmarshaler) Unmarshal(message any) *connect.Error {
 
 func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(context.Context, io.Reader, any) error) *connect.Error {
 	if u.alreadyRead {
-		return connect.Errorf(connect.CodeInternal, "%s", io.EOF).WithCause(io.EOF)
+		// A unary response has one message, so the stream has ended cleanly.
+		return connect.Errorf(connect.CodeUnknown, "%s", io.EOF).WithCause(io.EOF)
 	}
 	u.alreadyRead = true
 	data := bufferpool.Get()
@@ -1178,7 +1179,7 @@ func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(cont
 	}
 	size := data.Len() // before unmarshal drains the buffer
 	if err := unmarshal(u.ctx, data, message); err != nil {
-		return connect.Errorf(connect.CodeInvalidArgument, "unmarshal message: %s", err).WithCause(err)
+		return codecError(connect.CodeInvalidArgument, "unmarshal message", err)
 	}
 	if u.stats != nil {
 		*u.stats = connect.MessageStats{Size: size, CompressedSize: compressedSize}

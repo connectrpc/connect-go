@@ -90,16 +90,26 @@ func (c *Compressor) Decompress(src io.Reader) (io.ReadCloser, error) {
 	if pooled, ok := c.readers.Get().(*decompressReader); ok {
 		if err := pooled.reader.Reset(src); err != nil {
 			// Pool poisoning risk on Reset failure: drop state, do not return.
-			return nil, fmt.Errorf("connectgzip: open reader: %w", err)
+			return nil, openReaderError(err)
 		}
 		pooled.closed = false
 		return pooled, nil
 	}
 	gzReader, err := gzip.NewReader(src)
 	if err != nil {
-		return nil, fmt.Errorf("connectgzip: open reader: %w", err)
+		return nil, openReaderError(err)
 	}
 	return &decompressReader{compressor: c, reader: gzReader}, nil
+}
+
+// openReaderError reports a failure to read the gzip header. compress/gzip
+// reports an empty src as io.EOF, but the compressed data is incomplete, so
+// we report io.ErrUnexpectedEOF instead.
+func openReaderError(err error) error {
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
+	return fmt.Errorf("connectgzip: open reader: %w", err)
 }
 
 type optionFunc func(*Compressor)

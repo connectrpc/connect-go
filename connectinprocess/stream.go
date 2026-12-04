@@ -133,7 +133,7 @@ func (p *streamPair) send(slot *pipe, msg any) error {
 		slot.filled = true
 		slot.cond.Broadcast()
 	}()
-	slot.err = p.t.copy(dst, msg)
+	slot.err = unexpectedIfEOF(p.t.copy(dst, msg))
 	copied = true
 	return nil
 }
@@ -347,6 +347,19 @@ func withoutCause(err *connect.Error) *connect.Error {
 		clone = clone.WithDetail(detail)
 	}
 	return clone
+}
+
+// unexpectedIfEOF converts an error from a CopyFunc that matches io.EOF, as
+// connecthttp does for codecs and compressors. It returns a [*connect.Error]
+// with [connect.CodeUnknown], the text of err, and io.ErrUnexpectedEOF as its
+// cause. A CopyFunc shouldn't report io.EOF, but one that does would otherwise
+// make a failed copy look like the clean end of the stream. Other errors are
+// returned unchanged.
+func unexpectedIfEOF(err error) error {
+	if !errors.Is(err, io.EOF) {
+		return err
+	}
+	return connect.NewError(connect.CodeUnknown, err.Error()).WithCause(io.ErrUnexpectedEOF)
 }
 
 // syncHeader copies src into dst. The values are cloned because the server
