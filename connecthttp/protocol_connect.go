@@ -735,6 +735,9 @@ func (hc *connectUnaryHandlerConn) ResponseTrailer() http.Header {
 }
 
 func (hc *connectUnaryHandlerConn) Close(err error) error {
+	if err == nil && !hc.marshaler.wroteHeader {
+		err = connect.Errorf(connect.CodeUnimplemented, "unary stream has zero messages")
+	}
 	if !hc.marshaler.wroteHeader {
 		hc.mergeResponseHeader()
 		// If the handler received a GET request and the resource hasn't changed,
