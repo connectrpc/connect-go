@@ -144,8 +144,9 @@ func (*connectHandler) SetTimeout(request *http.Request) (context.Context, conte
 
 func (h *connectHandler) CanHandlePayload(request *http.Request, contentType string) bool {
 	if request.Method == http.MethodGet {
-		query := request.URL.Query()
-		codecName := query.Get(connectUnaryEncodingQueryParameter)
+		// ParseForm caches the parsed query on the request for NewConn.
+		_ = request.ParseForm()
+		codecName := request.Form.Get(connectUnaryEncodingQueryParameter)
 		contentType = connectContentTypeForCodecName(
 			h.spec.StreamType,
 			codecName,
@@ -161,7 +162,12 @@ func (h *connectHandler) NewConn(
 	info *connect.CallInfo,
 ) (handlerConnCloser, bool) {
 	ctx := request.Context()
-	query := request.URL.Query()
+	// Only GET requests carry the message and options in the query.
+	var query url.Values
+	if request.Method == http.MethodGet {
+		_ = request.ParseForm()
+		query = request.Form
+	}
 	// We need to parse metadata before entering the interceptor stack; we'll
 	// send the error to the client later on.
 	var contentEncoding, acceptEncoding string
@@ -254,7 +260,6 @@ func (h *connectHandler) NewConn(
 	peer := peer{
 		Addr:     request.RemoteAddr,
 		Protocol: connect.ProtocolNameConnect,
-		Query:    query,
 	}
 	if h.spec.StreamType == connect.StreamTypeUnary {
 		conn = &connectUnaryHandlerConn{
