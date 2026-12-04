@@ -361,7 +361,7 @@ func (t *transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	info.TransportInfo = clientInfo
 	state := t.clientStateForSpec(spec)
 	if state.err != nil {
-		return nil, state.err
+		return nil, state.err // already converted by toClientError
 	}
 	opts, sendCodecName, protocolClient := state.opts, state.sendCodecName, state.client
 	conn := protocolClient.NewConn(ctx, spec, make(http.Header, 8))
@@ -389,7 +389,9 @@ func (t *transport) clientStateForSpec(spec connect.Spec) *clientState {
 	resolve, ok := t.clientStates.Load(spec.Procedure)
 	if !ok {
 		resolve, _ = t.clientStates.LoadOrStore(spec.Procedure, sync.OnceValue(func() *clientState {
-			return t.newClientState(spec)
+			state := t.newClientState(spec)
+			state.err = toRemoteError(state.err)
+			return state
 		}))
 	}
 	return resolve.(func() *clientState)() //nolint:errcheck,forcetypeassert // map only stores func() *clientState

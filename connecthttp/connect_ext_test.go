@@ -466,11 +466,10 @@ func TestServer(t *testing.T) {
 			got = append(got, msg.GetSum())
 			cancel()
 			_, err = stream.Receive()
-			assert.Equal(t, connect.CodeOf(err), connect.CodeCanceled)
 			assert.Equal(t, got, expect)
-			var cerr *connect.Error
-			assert.True(t, errors.As(err, &cerr))
-			assert.False(t, cerr.IsRemote())
+			// Errors from the client side of an RPC are remote, even when the
+			// client produced them.
+			assertRemote(t, err, connect.CodeCanceled, "Receive after cancel")
 			assert.Nil(t, stream.Close())
 		})
 		t.Run("cumsum_cancel_before_send", func(t *testing.T) {
@@ -494,10 +493,7 @@ func TestServer(t *testing.T) {
 			// On a subsequent send, ensure that we are still catching context
 			// cancellations.
 			err = stream.Send(&pingv1.CumSumRequest{Number: 19})
-			assert.Equal(t, connect.CodeOf(err), connect.CodeCanceled, assert.Sprintf("%v", err))
-			var cerr *connect.Error
-			assert.True(t, errors.As(err, &cerr))
-			assert.False(t, cerr.IsRemote())
+			assertRemote(t, err, connect.CodeCanceled, "Send after cancel")
 			assert.Nil(t, stream.CloseSend())
 			assert.Nil(t, stream.Close())
 		})
@@ -1566,11 +1562,56 @@ func TestContextError(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = stream.Send(&pingv1.CumSumRequest{})
-	var connectErr *connect.Error
-	assert.NotNil(t, err)
-	assert.True(t, errors.As(err, &connectErr))
-	assert.Equal(t, connectErr.Code(), connect.CodeCanceled)
-	assert.False(t, connectErr.IsRemote())
+	// Errors from the client side of an RPC are remote, even when the client
+	// produced them.
+	assertRemote(t, err, connect.CodeCanceled, "Send after cancel")
+}
+
+// assertRemote checks that err is a remote *connect.Error with code.
+func assertRemote(t *testing.T, err error, code connect.Code, operation string) {
+	t.Helper()
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if !assert.True(t, ok, assert.Sprintf("%s = %v, want a *connect.Error", operation, err)) {
+		return
+	}
+	assert.Equal(t, connectErr.Code(), code, assert.Sprintf("%s", operation))
+	assert.True(t, connectErr.IsRemote(), assert.Sprintf("%s = %v, want a remote error", operation, err))
+}
+
+// TestClientErrorsAreRemote verifies that errors the client side of an RPC
+// produces itself, not just errors the server sends, are remote, so a handler
+// that returns one doesn't send it, with its internal details, to its own
+// caller.
+func TestClientErrorsAreRemote(t *testing.T) {
+	t.Parallel()
+	// Nothing listens on a closed server's address, so connecting fails.
+	closed := httptest.NewServer(http.NotFoundHandler())
+	unreachableURL := closed.URL
+	closed.Close()
+	unreachable := pingv1connect.NewPingServiceClient(
+		connect.NewClient(connecthttp.NewTransport(http.DefaultClient, unreachableURL)),
+	)
+	_, err := unreachable.Ping(t.Context(), &pingv1.PingRequest{})
+	assertRemote(t, err, connect.CodeUnavailable, "Ping to an unreachable server")
+
+	// A handler that returns that error sends only an internal error.
+	mux := http.NewServeMux()
+	srv := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(srv, &pluggablePingServer{
+		ping: func(ctx context.Context, request *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+			return unreachable.Ping(ctx, request)
+		},
+	})
+	connecthttp.Mount(mux, srv)
+	server := memhttptest.NewServer(t, mux)
+	client := pingv1connect.NewPingServiceClient(
+		connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL())),
+	)
+	_, err = client.Ping(t.Context(), &pingv1.PingRequest{})
+	assertRemote(t, err, connect.CodeInternal, "Ping through a handler")
+	if connectErr, ok := errors.AsType[*connect.Error](err); ok {
+		assert.Equal(t, connectErr.Message(), "", assert.Sprintf("the handler's caller must not see the dial error"))
+	}
 }
 
 func TestGRPCMarshalStatus(t *testing.T) {

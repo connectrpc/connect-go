@@ -118,6 +118,24 @@ func wrapIfUncoded(err error) error {
 	return connect.NewError(connect.CodeUnknown, maybeCodedErr.Error()).WithCause(maybeCodedErr)
 }
 
+// toRemoteError converts an error from the client side of an RPC into the
+// error the caller sees, as wrapIfUncoded does, and marks it remote: it's the
+// outcome of a remote call, whether the server sent it or the transport
+// produced it, so a server transport won't forward it as a handler's own
+// verdict. The clean end of a stream, which matches io.EOF, isn't an RPC
+// error, so it isn't marked.
+func toRemoteError(err error) error {
+	err = wrapIfUncoded(err)
+	if err == nil || errors.Is(err, io.EOF) {
+		return err
+	}
+	connectErr, ok := asError(err)
+	if !ok || connectErr.IsRemote() {
+		return err
+	}
+	return connectErr.WithRemote()
+}
+
 // scrubHandlerError converts a handler's returned error into the wire
 // verdict: only a locally authored *connect.Error keeps its code, message,
 // and details. Remote errors become [connect.CodeInternal] and other errors

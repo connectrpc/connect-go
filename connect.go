@@ -435,7 +435,8 @@ type Spec struct {
 // completion is reported as io.EOF; check for it with [errors.Is]. Context
 // cancellation may be reported directly as [context.Canceled] or
 // [context.DeadlineExceeded], or as an [*Error] whose cause matches one of
-// those errors.
+// those errors. [*Error] values returned by the stream should be marked via
+// [Error.WithRemote] since they are the outcome of a remote call.
 //
 // The stream does not expose [Spec] or [CallInfo]. The Spec is passed
 // alongside the stream into [ClientFunc], and the CallInfo is reached through
@@ -531,7 +532,19 @@ type ServerFunc func(ctx context.Context, spec Spec, stream ServerStream) error
 // [NewClient] applies the chain when the client is constructed, so the
 // interceptor function runs once, not once per RPC. Keep per-RPC state in the
 // returned ClientFunc or stream wrapper.
+//
+// Callers see an error an interceptor returns as the outcome of the RPC, so an
+// interceptor that creates its own errors should mark them with
+// [Error.WithRemote], as transports do.
 type ClientInterceptor func(next ClientFunc) ClientFunc
+
+// TODO: Provide an opt-in ClientInterceptor that marks every error from the
+// interceptors and transport beneath it as remote, to protect against impls
+// that fail to mark them as remote. We don't do this automatically because it
+// costs a stream wrapper per call and it prevents users from being able to
+// deliberately return a local [*Error]. An interceptor lets the user decide
+// whether to perform this defensive step and where/when in the chain it should
+// be done.
 
 // ServerInterceptor wraps a [ServerFunc]. It may return an error without
 // calling next to short-circuit the RPC.
@@ -1018,9 +1031,14 @@ func (e *Error) Details() []*ErrorDetail {
 	return slices.Clone(e.details)
 }
 
-// IsRemote reports whether this error is a peer's RPC verdict rather than
-// the local handler's own. Server transports must not forward a remote Error
-// as the handler's own RPC verdict.
+// IsRemote reports whether this error is the outcome of a remote procedure
+// call, rather than one a handler created for its own RPC. That includes
+// errors the server sent and errors the client side produced for the call,
+// such as a canceled context or a failed connection. Server transports must
+// not forward a remote Error as the handler's own RPC verdict: it may not be
+// the right verdict for the handler's caller, and it may reveal internal
+// details. A handler that wants to send a remote error's code to its caller
+// must create its own Error.
 func (e *Error) IsRemote() bool {
 	return e != nil && e.remote
 }
@@ -1074,7 +1092,8 @@ func (e *Error) WithCause(err error) *Error {
 	return &clone
 }
 
-// WithRemote returns a cloned error marked as a peer's RPC verdict.
+// WithRemote returns a cloned error marked as the outcome of a remote call.
+// See [Error.IsRemote].
 func (e *Error) WithRemote() *Error {
 	if e == nil {
 		return nil

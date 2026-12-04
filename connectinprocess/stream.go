@@ -122,7 +122,7 @@ func (p *streamPair) send(slot *pipe, msg any) error {
 			return io.EOF
 		}
 		if err := p.ctx.Err(); err != nil {
-			return err
+			return newContextError(err)
 		}
 		if slot.closed {
 			return io.EOF
@@ -167,7 +167,7 @@ func (p *streamPair) receive(slot *pipe, dst any) (filled bool, err error) {
 		}
 		if err := p.ctx.Err(); err != nil {
 			slot.dst = nil
-			return false, err
+			return false, newContextError(err)
 		}
 		if slot.closed {
 			slot.dst = nil
@@ -228,7 +228,7 @@ func (s *clientStream) SendHeaders() error {
 
 func (s *clientStream) Send(msg any) error {
 	s.dispatch()
-	return s.send(&s.request, msg)
+	return toRemoteError(s.send(&s.request, msg))
 }
 
 func (s *clientStream) CloseSend() error {
@@ -242,7 +242,7 @@ func (s *clientStream) CloseSend() error {
 // then the end of the stream, as connecthttp does.
 func (s *clientStream) Receive(dst any) error {
 	if s.spec.StreamType != connect.StreamTypeUnary && s.spec.StreamType != connect.StreamTypeClient {
-		return s.next(dst)
+		return toRemoteError(s.next(dst))
 	}
 	if s.end != nil {
 		return io.EOF
@@ -259,7 +259,7 @@ func (s *clientStream) Receive(dst any) error {
 	case errors.Is(err, io.EOF):
 		err = connect.Errorf(connect.CodeUnimplemented, "unary stream has zero messages")
 	}
-	return err
+	return toRemoteError(err)
 }
 
 // Close cancels before closing the request side. Waiters woken by the close
@@ -385,4 +385,35 @@ func syncHeader(dst, src *connect.Header) {
 	for key, vals := range src.All() {
 		dst.SetValues(key, slices.Clone(vals))
 	}
+}
+
+// newContextError returns the given context error wrapped in a [*connect.Error]
+// with an appropriate code.
+func newContextError(err error) *connect.Error {
+	code := connect.CodeCanceled
+	if errors.Is(err, context.DeadlineExceeded) {
+		code = connect.CodeDeadlineExceeded
+	}
+	return connect.NewError(code, err.Error()).WithCause(err)
+}
+
+// toRemoteError converts an error from the client side of an RPC into the
+// error the caller sees and marks it remote. The clean end of a stream, which
+// matches io.EOF, isn't an RPC error, so it's returned unchanged. Every other
+// error is a remote [*connect.Error]: it's the outcome of a remote call,
+// whether the server returned it or the transport produced it, so a server
+// transport won't forward it as a handler's own verdict. Uncoded errors, such
+// as from a CopyFunc, get [connect.CodeUnknown].
+func toRemoteError(err error) error {
+	if err == nil || errors.Is(err, io.EOF) {
+		return err
+	}
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if !ok || connectErr == nil {
+		return connect.NewError(connect.CodeUnknown, err.Error()).WithCause(err).WithRemote()
+	}
+	if connectErr.IsRemote() {
+		return err
+	}
+	return connectErr.WithRemote()
 }
