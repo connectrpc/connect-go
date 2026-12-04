@@ -133,7 +133,10 @@ func (p *streamPair) send(slot *pipe, msg any) error {
 		slot.filled = true
 		slot.cond.Broadcast()
 	}()
-	slot.err = p.t.copy(dst, msg)
+	slot.err = nil
+	if err := p.t.copy(dst, msg); err != nil {
+		slot.err = connect.Errorf(connect.CodeInvalidArgument, "copy message: %s", err).WithCause(err)
+	}
 	copied = true
 	return nil
 }
