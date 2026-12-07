@@ -194,7 +194,7 @@ func (g *grpcHandler) NewConn(
 		info.ResponseEncoding = responseCompression
 		sendStats, receiveStats = &info.SendStats, &info.ReceiveStats
 	}
-	conn := wrapHandlerConnWithCodedErrors(&grpcHandlerConn{
+	conn := wrapHandlerConnWithCodedErrors(ctx, &grpcHandlerConn{
 		spec: g.spec,
 		peer: peer{
 			Addr:     request.RemoteAddr,

@@ -242,7 +242,7 @@ func (s *clientStream) CloseSend() error {
 // then the end of the stream, as connecthttp does.
 func (s *clientStream) Receive(dst any) error {
 	if s.spec.StreamType != connect.StreamTypeUnary && s.spec.StreamType != connect.StreamTypeClient {
-		return toRemoteError(s.next(dst))
+		return s.next(dst)
 	}
 	if s.end != nil {
 		return io.EOF
@@ -251,15 +251,15 @@ func (s *clientStream) Receive(dst any) error {
 	switch {
 	case err == nil:
 		if drainErr := s.next(dst); drainErr == nil {
-			err = connect.Errorf(connect.CodeUnimplemented, "unary stream has multiple messages")
+			err = connect.Errorf(connect.CodeUnimplemented, "unary stream has multiple messages").WithRemote()
 			s.finish(io.EOF)
 		} else if !errors.Is(drainErr, io.EOF) {
 			err = drainErr
 		}
 	case errors.Is(err, io.EOF):
-		err = connect.Errorf(connect.CodeUnimplemented, "unary stream has zero messages")
+		err = connect.Errorf(connect.CodeUnimplemented, "unary stream has zero messages").WithRemote()
 	}
-	return toRemoteError(err)
+	return err
 }
 
 // Close cancels before closing the request side. Waiters woken by the close
@@ -277,11 +277,12 @@ func (s *clientStream) next(dst any) error {
 	s.dispatch()
 	filled, err := s.receive(&s.response, dst)
 	if filled {
-		return err
+		return toRemoteError(err)
 	}
 	if errors.Is(err, io.EOF) && s.serverErr != nil {
 		err = asClientErr(s.serverErr)
 	}
+	err = toRemoteError(err)
 	s.finish(err)
 	return err
 }

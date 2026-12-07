@@ -1614,6 +1614,71 @@ func TestClientErrorsAreRemote(t *testing.T) {
 	}
 }
 
+// TestRemoteErrorAfterHandlerContextEnds verifies that a handler returning a
+// remote error after its own context has ended sends the context's code, so
+// its caller sees why the RPC ended. While the handler's context is live, a
+// remote error is still sent as CodeInternal.
+func TestRemoteErrorAfterHandlerContextEnds(t *testing.T) {
+	t.Parallel()
+	type cancelKey struct{}
+	cases := map[string]connect.Code{
+		"live":     connect.CodeInternal,
+		"canceled": connect.CodeCanceled,
+		"deadline": connect.CodeDeadlineExceeded,
+	}
+	srv := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(srv, &pluggablePingServer{
+		ping: func(ctx context.Context, _ *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+			info, _ := connect.CallInfoForServerContext(ctx)
+			switch info.RequestHeader().Get("X-Case") {
+			case "canceled":
+				cancel, _ := ctx.Value(cancelKey{}).(context.CancelFunc)
+				cancel()
+			case "deadline":
+				<-ctx.Done()
+			}
+			return nil, connect.NewError(connect.CodeUnavailable, "dial 10.0.0.1").WithRemote()
+		},
+	})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	// The middleware lets the handler's context end without ending the
+	// caller's.
+	server := memhttptest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		ctx = context.WithValue(ctx, cancelKey{}, cancel)
+		if r.Header.Get("X-Case") == "deadline" {
+			var cancelTimeout context.CancelFunc
+			ctx, cancelTimeout = context.WithTimeout(ctx, 10*time.Millisecond)
+			defer cancelTimeout()
+		}
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	protocols := map[string][]connecthttp.Option{
+		"connect":  nil,
+		"grpc":     {connecthttp.WithGRPC()},
+		"grpc-web": {connecthttp.WithGRPCWeb()},
+	}
+	for protocol, opts := range protocols {
+		client := pingv1connect.NewPingServiceClient(
+			connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), opts...)),
+		)
+		for name, want := range cases {
+			t.Run(protocol+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				ctx, info := connect.NewClientContext(t.Context())
+				info.RequestHeader().Set("X-Case", name)
+				_, err := client.Ping(ctx, &pingv1.PingRequest{})
+				assertRemote(t, err, want, "Ping")
+				if connectErr, ok := errors.AsType[*connect.Error](err); ok {
+					assert.Equal(t, connectErr.Message(), "")
+				}
+			})
+		}
+	}
+}
+
 func TestGRPCMarshalStatus(t *testing.T) {
 	t.Parallel()
 

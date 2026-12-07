@@ -112,8 +112,8 @@ func (w *ErrorWriter) IsSupported(request *http.Request) bool {
 //
 // Write does not read or close the request body.
 func (w *ErrorWriter) Write(response http.ResponseWriter, request *http.Request, err error) error {
-	err = scrubHandlerError(err)
 	ctx := request.Context()
+	err = scrubHandlerError(ctx, err)
 	ctype := canonicalizeContentType(getHeaderCanonical(request.Header, headerContentType))
 	switch protocolType := w.classifyRequest(request); protocolType {
 	case connectStreamProtocol:

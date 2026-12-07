@@ -361,7 +361,7 @@ func (t *transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	info.TransportInfo = clientInfo
 	state := t.clientStateForSpec(spec)
 	if state.err != nil {
-		return nil, state.err // already converted by toClientError
+		return nil, state.err // already converted by toRemoteError
 	}
 	opts, sendCodecName, protocolClient := state.opts, state.sendCodecName, state.client
 	conn := protocolClient.NewConn(ctx, spec, make(http.Header, 8))

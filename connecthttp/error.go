@@ -141,24 +141,33 @@ func toRemoteError(err error) error {
 // and details. Remote errors become [connect.CodeInternal] and other errors
 // [connect.CodeUnknown] (context errors keep their codes), all with no
 // message. The original error stays attached as a local-only cause.
-func scrubHandlerError(err error) error {
+func scrubHandlerError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
 	if cerr, ok := asError(err); ok {
-		if cerr.IsRemote() {
-			return connect.NewError(connect.CodeInternal, "").WithCause(err)
+		if !cerr.IsRemote() {
+			return err
 		}
-		return err
+		code := connect.CodeInternal
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			code = contextCode(ctxErr)
+		}
+		return connect.NewError(code, "").WithCause(err)
 	}
-	code := connect.CodeUnknown
+	return connect.NewError(contextCode(err), "").WithCause(err)
+}
+
+// contextCode returns the code for a context error, or [connect.CodeUnknown]
+// for any other error.
+func contextCode(err error) connect.Code {
 	switch {
 	case errors.Is(err, context.Canceled):
-		code = connect.CodeCanceled
+		return connect.CodeCanceled
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
-		code = connect.CodeDeadlineExceeded
+		return connect.CodeDeadlineExceeded
 	}
-	return connect.NewError(code, "").WithCause(err)
+	return connect.CodeUnknown
 }
 
 // wrapIfContextError applies connect.CodeCanceled or connect.CodeDeadlineExceeded to Go's

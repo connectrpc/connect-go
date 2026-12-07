@@ -538,14 +538,6 @@ type ServerFunc func(ctx context.Context, spec Spec, stream ServerStream) error
 // [Error.WithRemote], as transports do.
 type ClientInterceptor func(next ClientFunc) ClientFunc
 
-// TODO: Provide an opt-in ClientInterceptor that marks every error from the
-// interceptors and transport beneath it as remote, to protect against impls
-// that fail to mark them as remote. We don't do this automatically because it
-// costs a stream wrapper per call and it prevents users from being able to
-// deliberately return a local [*Error]. An interceptor lets the user decide
-// whether to perform this defensive step and where/when in the chain it should
-// be done.
-
 // ServerInterceptor wraps a [ServerFunc]. It may return an error without
 // calling next to short-circuit the RPC.
 //
