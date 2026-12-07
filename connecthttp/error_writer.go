@@ -75,17 +75,17 @@ func (w *ErrorWriter) classifyRequest(request *http.Request) protocolType {
 	case isPost && strings.HasPrefix(ctype, connectStreamingContentTypePrefix):
 		// Streaming ignores the requireConnectProtocolHeader option as the
 		// Content-Type is enough to determine the protocol.
-		if err := connectCheckProtocolVersion(request, false /* required */); err != nil {
+		if err := connectCheckProtocolVersion(request, nil, false /* required */); err != nil {
 			return unknownProtocol
 		}
 		return connectStreamProtocol
 	case isPost && strings.HasPrefix(ctype, connectUnaryContentTypePrefix):
-		if err := connectCheckProtocolVersion(request, w.requireConnectProtocolHeader); err != nil {
+		if err := connectCheckProtocolVersion(request, nil, w.requireConnectProtocolHeader); err != nil {
 			return unknownProtocol
 		}
 		return connectUnaryProtocol
 	case isGet:
-		if err := connectCheckProtocolVersion(request, w.requireConnectProtocolHeader); err != nil {
+		if err := connectCheckProtocolVersion(request, request.URL.Query(), w.requireConnectProtocolHeader); err != nil {
 			return unknownProtocol
 		}
 		return connectUnaryProtocol
