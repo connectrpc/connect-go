@@ -96,7 +96,7 @@ func (s *connectUnaryClientStream) Receive(dst any) error {
 }
 
 // receiveUnaryResponse reads the single response message, mapping a cardinality
-// violation to CodeUnimplemented, then s trailers and closes the response.
+// violation to CodeUnimplemented, then syncs trailers and closes the response.
 func receiveUnaryResponse(conn streamingClientConn, dst any, info *connect.CallInfo) error {
 	err := wrapIfUncoded(conn.Receive(dst))
 	if err == nil {
