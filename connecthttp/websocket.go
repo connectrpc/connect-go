@@ -123,41 +123,41 @@ var (
 // requests. Unary and server streaming procedures fail WebSocket RPCs with
 // [connect.CodeUnimplemented]. With [NewTransport], Connect clients call
 // client streaming and bidi streaming RPCs over WebSocket and the rest over
-// HTTP. The gRPC and gRPC-Web protocols don't use WebSocket, so this option
-// has no effect when combined with [WithGRPC] or [WithGRPCWeb]. Use
-// [WithConditionalOptions] to enable it for some procedures.
+// HTTP. The gRPC and gRPC-Web protocols don't use WebSocket. The option has
+// no effect with [WithGRPC] or [WithGRPCWeb].
 //
 // Browsers can't set headers on the WebSocket handshake. Clients send the
 // request headers of an RPC in the first WebSocket message instead. A server
 // accepts only the request headers listed with [WithWebSocketAllowedHeaders].
 // HTTP middleware sees only the handshake. Authenticate RPCs in a
-// [connect.ServerInterceptor] or in the procedure. A server rejects
-// handshakes from web pages on other origins unless they are listed with
-// [WithWebSocketAllowedOrigins].
+// [connect.ServerInterceptor] or in the procedure.
 //
-// The handshake uses HTTP/1.1. An HTTP/2-only client can't dial.
+// By default a server rejects handshakes from web pages on other origins. To
+// allow them, list their origins with [WithWebSocketAllowedOrigins].
+//
+// The handshake uses HTTP/1.1. An HTTP/2-only client can't connect.
 //
 // A server RPC ends at the request context deadline or the client timeout,
 // whichever comes first. To bound RPCs on the server, set a deadline on the
-// request context in HTTP middleware.
+// request context in HTTP middleware. A deadline set in a
+// [connect.ServerInterceptor] reaches the procedure's context, but it doesn't
+// interrupt a blocked Receive or Send.
 //
-// A deadline set inside a [connect.ServerInterceptor] reaches the procedure's
-// context, but it does not interrupt a blocked Receive or Send on the
-// connection.
-//
-// [http.Server] ReadTimeout and WriteTimeout stop applying once the
-// connection upgrades, and [http.TimeoutHandler] cannot upgrade connections.
+// The [http.Server] ReadTimeout and WriteTimeout stop applying once the
+// connection upgrades, and [http.TimeoutHandler] can't upgrade connections.
 // The server waits up to 10 seconds for the first message.
 //
-// An [*http.Client] works as is. Its Timeout bounds only the handshake. Use
-// a context deadline to bound an RPC. Clients don't follow redirects. A
-// redirect fails the dial with [connect.CodeUnknown].
+// An [*http.Client] works as is. Its Timeout bounds only the handshake. To
+// bound an RPC, use a context deadline. The transport doesn't follow
+// redirects on the handshake. A redirect fails the RPC with
+// [connect.CodeUnknown].
 //
 // Any other [HTTPClient] must return the 101 response with its body
-// unchanged. The body must implement [io.ReadWriteCloser]. A client that
-// buffers or wraps the body fails the dial with [connect.CodeInternal]. An
-// inner [*http.Client] with a Timeout wraps the body. A client that follows
-// a redirect also fails the dial with [connect.CodeInternal].
+// unchanged, and the body must implement [io.ReadWriteCloser]. If the
+// HTTPClient buffers or wraps the body, the RPC fails with
+// [connect.CodeInternal]. An [*http.Client] with a Timeout wraps the body,
+// so an HTTPClient that delegates to one fails too. An HTTPClient that
+// follows a redirect also fails the RPC with [connect.CodeInternal].
 func WithWebSocket() Option {
 	return websocketOption{}
 }
@@ -169,45 +169,46 @@ func WithWebSocket() Option {
 // header that isn't on the list fails the RPC with [connect.CodeInternal].
 //
 // The list applies only to RPCs over WebSocket. It doesn't affect RPCs over
-// HTTP or the headers of the handshake itself, such as cookies. A listed
-// header replaces the handshake header of the same name.
+// HTTP. It doesn't affect the headers of the handshake itself, such as
+// Cookie, either. If a client sends a listed header, its values replace the
+// handshake header of the same name.
 //
-// The list is empty by default. Names are compared ignoring case, and there
-// are no wildcards. Reserved names, such as Cookie or any name starting with
-// Connect-, are never accepted.
+// The list is empty by default. Names match ignoring case, with no wildcards.
+// The server never accepts reserved names, such as Cookie or any name
+// starting with Connect-, even if they are listed.
 //
-// Any client can set a header on the list. Don't list a header that a proxy
-// sets to convey identity, such as the user header of an authenticating
-// proxy.
+// Any client can set a listed header. Don't list a header that a proxy sets
+// to identify the user, such as X-Forwarded-User.
 //
-// The option replaces any previously configured list.
+// Each use of the option replaces the previous list.
 func WithWebSocketAllowedHeaders(names ...string) Option {
 	return websocketAllowedHeadersOption(names)
 }
 
-// WithWebSocketAllowedOrigins sets the origins of web pages that may call the
-// server over WebSocket when they are served from another origin, much like
-// AllowedOrigins in a CORS configuration. CORS doesn't apply to WebSocket, and
-// browsers send the user's cookies with the handshake without a preflight.
-// For RPCs over HTTP, configure CORS in HTTP middleware as usual.
+// WithWebSocketAllowedOrigins sets which cross-origin web pages may call the
+// server over WebSocket, much like AllowedOrigins in a CORS configuration.
+// CORS doesn't apply to WebSocket. Browsers send the handshake without a
+// preflight and attach the user's cookies. For RPCs over HTTP, configure CORS
+// in HTTP middleware.
 //
 // By default a server accepts a handshake only if the host in its Origin
 // header matches the host of the request. It rejects other handshakes with
-// HTTP status 403. Handshakes without an Origin header don't come from
-// browsers and are always accepted. List your web application's origin if it
-// is served from another origin, or if a proxy in front of the server
-// rewrites Host. Every listed origin can open streams with the user's
-// cookies.
+// HTTP status 403. A handshake without an Origin header doesn't come from a
+// browser, and the server always accepts it. If your web application runs on
+// another origin, or a proxy in front of the server rewrites Host, list the
+// application's origin. Pages on every listed origin can call the server
+// with the user's cookies.
 //
-// On a TLS connection a same-origin Origin must use https. Behind a proxy
-// that terminates TLS the server can't check the scheme. Serve the host with
-// HSTS so a page on plain http can't open a WebSocket.
+// Each entry is a whole origin as in CORS, such as https://app.example.com.
+// The server compares it with the Origin header ignoring case, including the
+// scheme and the port. There are no wildcards, and the server never accepts
+// null.
 //
-// An entry is an origin as in CORS, such as https://example.com. It is compared
-// with the Origin header as a whole, including the scheme and the port,
-// ignoring case. There are no wildcards, and null is never accepted.
+// On a TLS connection, a same-origin Origin must also use https. Behind a
+// proxy that terminates TLS, the server can't check the scheme. Serve the
+// host with HSTS to stop a page on plain http from opening a WebSocket.
 //
-// The option replaces any previously configured list.
+// Each use of the option replaces the previous list.
 func WithWebSocketAllowedOrigins(origins ...string) Option {
 	return websocketAllowedOriginsOption(origins)
 }
