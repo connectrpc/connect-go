@@ -17,7 +17,6 @@ package connecthttp
 import (
 	"errors"
 	"io"
-	"sync"
 
 	"connectrpc.com/connect/v2"
 )
@@ -95,7 +94,7 @@ func (s *connectUnaryClientStream) Receive(dst any) error {
 }
 
 // receiveUnaryResponse reads the single response message, mapping a cardinality
-// violation to CodeUnimplemented, then syncs trailers and closes the response.
+// violation to CodeUnimplemented, then s trailers and closes the response.
 func receiveUnaryResponse(conn streamingClientConn, dst any, info *connect.CallInfo) error {
 	err := wrapIfUncoded(conn.Receive(dst))
 	if err == nil {
@@ -212,16 +211,12 @@ func (s *connectStreamingClientStream) Close() error {
 	return wrapIfUncoded(err)
 }
 
-// newProtocolClient builds a v1 protocol client for spec from the transport's
-// resolved options, adapting the v2 codec/compressors to the in-package types.
-func (t *transport) newProtocolClient(spec connect.Spec, opts *options) (protocolClient, error) {
+func (t *transport) newProtocolClient(opts *options, procedureURL *url.URL) (protocolClient, error) {
 	proto, err := selectClientProtocol(opts.protocol)
 	if err != nil {
 		return nil, err
 	}
 	codecs := newReadOnlyCodecs(opts.codecs)
-	procedureURL := *t.baseURLPtr
-	procedureURL.Path = joinURLPath(t.baseURLPtr.Path, spec.Procedure)
 	return proto.NewClient(&protocolClientParams{
 		CompressionName:  opts.sendCompressor,
 		CompressionPools: newReadOnlyCompressionPools(opts.compressors),
@@ -229,7 +224,7 @@ func (t *transport) newProtocolClient(spec connect.Spec, opts *options) (protoco
 		Protobuf:         codecs.Protobuf(),
 		CompressMinBytes: opts.compressMinBytes,
 		HTTPClient:       t.httpClient,
-		URL:              &procedureURL,
+		URL:              procedureURL,
 		ReadMaxBytes:     opts.readMaxBytes,
 		SendMaxBytes:     opts.sendMaxBytes,
 		EnableGet:        opts.getEnabled,

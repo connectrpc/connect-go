@@ -133,9 +133,6 @@ type protocolClientParams struct {
 // Client is the client side of a protocol. HTTP clients typically use a single
 // protocol, codec, and compressor to send requests.
 type protocolClient interface {
-	// peer describes the server for the RPC.
-	Peer() peer
-
 	// WriteRequestHeader writes any protocol-specific request headers.
 	WriteRequestHeader(connect.StreamType, http.Header)
 
@@ -151,8 +148,6 @@ type protocolClient interface {
 // streamingClientConn is the client's view of a bidirectional message exchange,
 // plus a method for registering a hook when the HTTP request is actually sent.
 type streamingClientConn interface {
-	Spec() connect.Spec
-	Peer() peer
 	Send(any) error
 	RequestHeader() http.Header
 	CloseRequest() error
@@ -166,8 +161,8 @@ type streamingClientConn interface {
 }
 
 // errorTranslatingHandlerConnCloser wraps a handlerConnCloser to ensure that
-// we always return coded errors to users and write coded errors to the
-// network.
+// we always return coded errors (or io.EOF) to users and write coded errors
+// to the network.
 //
 // It's used in protocol implementations.
 type errorTranslatingHandlerConnCloser struct {
@@ -198,8 +193,8 @@ func (hc *errorTranslatingHandlerConnCloser) getHTTPMethod() string {
 }
 
 // wrapHandlerConnWithCodedErrors ensures that we (1) scrub handler errors
-// before writing them to the network, and (2) return *Errors from all
-// exported APIs.
+// before writing them to the network, and (2) return *Errors (or io.EOF) from
+// all exported APIs.
 func wrapHandlerConnWithCodedErrors(conn handlerConnCloser) handlerConnCloser {
 	return &errorTranslatingHandlerConnCloser{
 		handlerConnCloser: conn,
