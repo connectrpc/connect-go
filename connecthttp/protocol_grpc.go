@@ -466,8 +466,7 @@ func (cc *grpcClientConn) readTrailers() http.Header {
 	trailer := cc.duplexCall.response.Trailer
 	for key, values := range trailer {
 		if len(values) == 0 {
-			// net/http adds the trailers announced in the headers without
-			// values, so drop those the server didn't send.
+			// Drop keys declared in the Trailer header but never sent.
 			delete(trailer, key)
 		}
 	}
