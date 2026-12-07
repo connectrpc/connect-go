@@ -161,8 +161,8 @@ type streamingClientConn interface {
 }
 
 // errorTranslatingHandlerConnCloser wraps a handlerConnCloser to ensure that
-// we always return coded errors to users and write coded errors to the
-// network.
+// we always return coded errors (or io.EOF) to users and write coded errors
+// to the network.
 //
 // It's used in protocol implementations.
 type errorTranslatingHandlerConnCloser struct {
@@ -193,8 +193,8 @@ func (hc *errorTranslatingHandlerConnCloser) getHTTPMethod() string {
 }
 
 // wrapHandlerConnWithCodedErrors ensures that we (1) scrub handler errors
-// before writing them to the network, and (2) return *Errors from all
-// exported APIs.
+// before writing them to the network, and (2) return *Errors (or io.EOF) from
+// all exported APIs.
 func wrapHandlerConnWithCodedErrors(conn handlerConnCloser) handlerConnCloser {
 	return &errorTranslatingHandlerConnCloser{
 		handlerConnCloser: conn,

@@ -151,7 +151,11 @@ func (h *connectHandler) NewConn(
 	info *connect.CallInfo,
 ) (handlerConnCloser, bool) {
 	ctx := request.Context()
-	query := request.URL.Query()
+	// Only GET requests carry the message and options in the query.
+	var query url.Values
+	if request.Method == http.MethodGet {
+		query = request.URL.Query()
+	}
 	// We need to parse metadata before entering the interceptor stack; we'll
 	// send the error to the client later on.
 	var contentEncoding, acceptEncoding string
@@ -176,7 +180,7 @@ func (h *connectHandler) NewConn(
 	}
 	if failed == nil {
 		required := h.RequireConnectProtocolHeader && (h.spec.StreamType == connect.StreamTypeUnary)
-		failed = connectCheckProtocolVersion(request, required)
+		failed = connectCheckProtocolVersion(request, query, required)
 	}
 
 	var requestBody io.ReadCloser
@@ -244,7 +248,6 @@ func (h *connectHandler) NewConn(
 	peer := peer{
 		Addr:     request.RemoteAddr,
 		Protocol: connect.ProtocolNameConnect,
-		Query:    query,
 	}
 	if h.spec.StreamType == connect.StreamTypeUnary {
 		conn = &connectUnaryHandlerConn{
@@ -388,8 +391,6 @@ func (c *connectClient) NewConn(
 				readMaxBytes: c.ReadMaxBytes,
 				stats:        receiveStats,
 			},
-			responseHeader:  make(http.Header),
-			responseTrailer: make(http.Header),
 		}
 		if spec.IdempotencyLevel == connect.IdempotencyNoSideEffects {
 			unaryConn.marshaler.enableGet = c.EnableGet
@@ -428,8 +429,6 @@ func (c *connectClient) NewConn(
 					stats:        receiveStats,
 				},
 			},
-			responseHeader:  make(http.Header),
-			responseTrailer: make(http.Header),
 		}
 		conn = streamingConn
 		duplexCall.SetValidateResponse(streamingConn.validateResponse)
@@ -500,13 +499,16 @@ func (cc *connectUnaryClientConn) onResponseReceive(fn func(*http.Response)) {
 }
 
 func (cc *connectUnaryClientConn) validateResponse(response *http.Response) *connect.Error {
-	for k, v := range response.Header {
-		if !strings.HasPrefix(k, connectUnaryTrailerPrefix) {
-			cc.responseHeader[k] = v
-			continue
+	for key, values := range response.Header {
+		if name, ok := strings.CutPrefix(key, connectUnaryTrailerPrefix); ok {
+			if cc.responseTrailer == nil {
+				cc.responseTrailer = make(http.Header)
+			}
+			cc.responseTrailer[name] = values
+			delete(response.Header, key)
 		}
-		cc.responseTrailer[k[len(connectUnaryTrailerPrefix):]] = v
 	}
+	cc.responseHeader = response.Header
 	if err := connectValidateUnaryResponseContentType(
 		cc.marshaler.codec.Name(),
 		cc.duplexCall.Method(),
@@ -601,7 +603,11 @@ func (cc *connectStreamingClientConn) Receive(msg any) error {
 		return nil
 	}
 	// See if the server sent an explicit error in the end-of-stream message.
-	mergeHeaders(cc.responseTrailer, cc.unmarshaler.Trailer())
+	if trailer := cc.unmarshaler.Trailer(); cc.responseTrailer == nil {
+		cc.responseTrailer = trailer
+	} else {
+		mergeHeaders(cc.responseTrailer, trailer)
+	}
 	if serverErr := cc.unmarshaler.EndStreamError(); serverErr != nil {
 		// This is expected from a protocol perspective, but receiving an
 		// end-of-stream message means that we're _not_ getting a regular message.
@@ -675,7 +681,7 @@ func (cc *connectStreamingClientConn) validateResponse(response *http.Response) 
 	if cc.info != nil {
 		cc.info.ResponseEncoding = encodingOrIdentity(compression)
 	}
-	mergeHeaders(cc.responseHeader, response.Header)
+	cc.responseHeader = response.Header
 	return nil
 }
 
@@ -954,7 +960,7 @@ func (m *connectUnaryMarshaler) recordStats(size, compressedSize int) {
 func (m *connectUnaryMarshaler) Marshal(message any) *connect.Error {
 	uncompressed := bufferpool.Get()
 	if err := m.codec.MarshalWrite(m.ctx, uncompressed, message); err != nil {
-		return connect.Errorf(connect.CodeInternal, "marshal message: %s", err).WithCause(err)
+		return codecError(connect.CodeInternal, "marshal message", err)
 	}
 	defer bufferpool.Put(uncompressed)
 	if uncompressed.Len() < m.compressMinBytes || m.compressionPool == nil {
@@ -1029,7 +1035,7 @@ func (m *connectUnaryRequestMarshaler) Marshal(message any) *connect.Error {
 func (m *connectUnaryRequestMarshaler) marshalWithGet(message any) *connect.Error {
 	var buffer bytes.Buffer
 	if err := m.stableCodec.MarshalWriteStable(context.Background(), &buffer, message); err != nil {
-		return connect.Errorf(connect.CodeInternal, "marshal message stable: %s", err).WithCause(err)
+		return codecError(connect.CodeInternal, "marshal message stable", err)
 	}
 	isTooBig := m.sendMaxBytes > 0 && buffer.Len() > m.sendMaxBytes
 	if isTooBig && m.compressionPool == nil {
@@ -1137,7 +1143,8 @@ func (u *connectUnaryUnmarshaler) Unmarshal(message any) *connect.Error {
 
 func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(context.Context, io.Reader, any) error) *connect.Error {
 	if u.alreadyRead {
-		return connect.Errorf(connect.CodeInternal, "%s", io.EOF).WithCause(io.EOF)
+		// A unary response has one message, so the stream has ended cleanly.
+		return connect.Errorf(connect.CodeUnknown, "%s", io.EOF).WithCause(io.EOF)
 	}
 	u.alreadyRead = true
 	data := bufferpool.Get()
@@ -1171,7 +1178,7 @@ func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(cont
 	}
 	size := data.Len() // before unmarshal drains the buffer
 	if err := unmarshal(u.ctx, data, message); err != nil {
-		return connect.Errorf(connect.CodeInvalidArgument, "unmarshal message: %s", err).WithCause(err)
+		return codecError(connect.CodeInvalidArgument, "unmarshal message", err)
 	}
 	if u.stats != nil {
 		*u.stats = connect.MessageStats{Size: size, CompressedSize: compressedSize}
@@ -1466,10 +1473,10 @@ func connectValidateStreamResponseContentType(requestCodecName string, streamTyp
 	return nil
 }
 
-func connectCheckProtocolVersion(request *http.Request, required bool) *connect.Error {
+func connectCheckProtocolVersion(request *http.Request, query url.Values, required bool) *connect.Error {
 	switch request.Method {
 	case http.MethodGet:
-		version := request.URL.Query().Get(connectUnaryConnectQueryParameter)
+		version := query.Get(connectUnaryConnectQueryParameter)
 		if version == "" && required {
 			return connect.Errorf(connect.CodeInvalidArgument, "missing required query parameter: set %s to %q", connectUnaryConnectQueryParameter, connectUnaryConnectQueryValue)
 		} else if version != "" && version != connectUnaryConnectQueryValue {

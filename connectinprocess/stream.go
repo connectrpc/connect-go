@@ -30,8 +30,7 @@ import (
 //
 // Each direction is a pipe guarded by mu. Receive posts its dst and waits.
 // Send copies its message straight into the posted dst. The sender may reuse
-// its message once Send returns. Every wait checks cancellation first, then a
-// delivered message, then the end of the pipe.
+// its message once Send returns.
 type streamPair struct {
 	t          *transport
 	spec       connect.Spec
@@ -48,6 +47,7 @@ type streamPair struct {
 	request    pipe
 	response   pipe
 	started    bool
+	readEnd    bool        // the client has read the end of the response pipe
 	stopWake   func() bool // releases the context.AfterFunc that wakes waiters
 	headerSent bool
 	serverErr  error
@@ -104,12 +104,23 @@ func (p *streamPair) flushHeaders() {
 	}
 }
 
-// send waits for the receiver to post a dst and copies msg into it. It
-// returns io.EOF once the pipe has closed.
+// send waits for the receiver to post a dst and copies msg into it. Each time
+// it wakes, it checks, in order: whether the client has read the end of the
+// response pipe, whether the context has ended, whether the pipe has closed,
+// and whether a dst is posted. It returns io.EOF if the client has read the
+// end or the pipe has closed, and the context error if the context ended
+// first.
+//
+// Reading the end releases the stream context, so the client's own Send
+// would otherwise report that cancellation instead of the end. Once the
+// client has read the end, the server has returned, so the pipe has closed.
 func (p *streamPair) send(slot *pipe, msg any) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
+		if p.readEnd {
+			return io.EOF
+		}
 		if err := p.ctx.Err(); err != nil {
 			return err
 		}
@@ -133,14 +144,17 @@ func (p *streamPair) send(slot *pipe, msg any) error {
 		slot.filled = true
 		slot.cond.Broadcast()
 	}()
-	slot.err = p.t.copy(dst, msg)
+	slot.err = unexpectedIfEOF(p.t.copy(dst, msg))
 	copied = true
 	return nil
 }
 
-// receive posts dst and waits for a sender to fill it. It reports whether
-// dst was filled. Otherwise err is the context error or io.EOF once the pipe
-// has closed.
+// receive posts dst and waits for a sender to fill it. Each time it wakes, it
+// checks, in order: whether dst was filled, whether the context has ended,
+// and whether the pipe has closed. It reports whether dst was filled.
+// Otherwise, err is the context error if the context has ended, and io.EOF if
+// the pipe has closed. When the client gets io.EOF from the response pipe, it
+// has read the end, and receive sets readEnd.
 func (p *streamPair) receive(slot *pipe, dst any) (filled bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -157,6 +171,9 @@ func (p *streamPair) receive(slot *pipe, dst any) (filled bool, err error) {
 		}
 		if slot.closed {
 			slot.dst = nil
+			if slot == &p.response {
+				p.readEnd = true
+			}
 			return false, io.EOF
 		}
 		slot.cond.Wait()
@@ -347,6 +364,19 @@ func withoutCause(err *connect.Error) *connect.Error {
 		clone = clone.WithDetail(detail)
 	}
 	return clone
+}
+
+// unexpectedIfEOF converts an error from a CopyFunc that matches io.EOF, as
+// connecthttp does for codecs and compressors. It returns a [*connect.Error]
+// with [connect.CodeUnknown], the text of err, and io.ErrUnexpectedEOF as its
+// cause. A CopyFunc shouldn't report io.EOF, but one that does would otherwise
+// make a failed copy look like the clean end of the stream. Other errors are
+// returned unchanged.
+func unexpectedIfEOF(err error) error {
+	if !errors.Is(err, io.EOF) {
+		return err
+	}
+	return connect.NewError(connect.CodeUnknown, err.Error()).WithCause(io.ErrUnexpectedEOF)
 }
 
 // syncHeader copies src into dst. The values are cloned because the server

@@ -407,7 +407,7 @@ type Spec struct {
 //
 // A caller drives the stream by sending request messages, closing the send side
 // with CloseSend, and receiving response messages until Receive reports the end
-// of the response stream with an error matching io.EOF under [errors.Is].
+// of the response stream as io.EOF; check for it with [errors.Is].
 // Reading to io.EOF releases the stream's resources and makes the response
 // trailers available on the call's [CallInfo]. To abandon a stream before
 // io.EOF, cancel the context passed to the [Client] call: that releases
@@ -432,8 +432,8 @@ type Spec struct {
 //
 // RPC status and protocol errors returned by streams can be inspected with
 // [errors.As] into [*Error] or classified with [CodeOf]. Clean receive-side
-// completion is reported by an error that matches io.EOF under [errors.Is].
-// Context cancellation may be reported directly as [context.Canceled] or
+// completion is reported as io.EOF; check for it with [errors.Is]. Context
+// cancellation may be reported directly as [context.Canceled] or
 // [context.DeadlineExceeded], or as an [*Error] whose cause matches one of
 // those errors.
 //
@@ -448,15 +448,15 @@ type ClientStream interface {
 	// message, or record timing. It is idempotent.
 	SendHeaders() error
 	// Send sends msg as the next request message. If the server has already
-	// ended the RPC, Send returns an error that matches io.EOF under
-	// errors.Is; call Receive to get the server's response or error.
+	// ended the RPC, Send returns io.EOF; check for it with errors.Is, then
+	// call Receive to get the server's response or error.
 	Send(msg any) error
 	// CloseSend closes the request side of the stream. It is idempotent.
 	CloseSend() error
 	// Receive reads the next response message into msg. It reports clean
-	// receive-side completion with an error that matches io.EOF under errors.Is.
-	// Reading to io.EOF releases the stream's resources; to abandon a stream
-	// earlier, cancel the call's context or call Close.
+	// receive-side completion as io.EOF; check for it with errors.Is. Reading
+	// to io.EOF releases the stream's resources; to abandon a stream earlier,
+	// cancel the call's context or call Close.
 	Receive(msg any) error
 	// Close releases the stream's resources, unblocking a pending Receive and
 	// tearing the stream down. It may be called concurrently with Receive,
@@ -489,13 +489,13 @@ type ClientStream interface {
 //
 // RPC status and protocol errors returned by streams can be inspected with
 // [errors.As] into [*Error] or classified with [CodeOf]. Clean receive-side
-// completion is reported by an error that matches io.EOF under [errors.Is].
-// Context cancellation may be reported directly as [context.Canceled] or
+// completion is reported as io.EOF; check for it with [errors.Is]. Context
+// cancellation may be reported directly as [context.Canceled] or
 // [context.DeadlineExceeded], or as an [*Error] whose cause matches one of
 // those errors.
 type ServerStream interface {
 	// Receive reads the next request message into msg. It reports clean
-	// receive-side completion with an error that matches io.EOF under errors.Is.
+	// receive-side completion as io.EOF; check for it with errors.Is.
 	Receive(msg any) error
 	// SendHeaders flushes the response headers and opens the stream without
 	// sending a response message. The first Send does this implicitly; call
@@ -782,9 +782,11 @@ type Codec interface {
 	// directly or wrapped with %w.
 	MarshalWrite(ctx context.Context, dst io.Writer, msg any) error
 	// UnmarshalRead decodes one message from src into msg. src is bounded to
-	// that message and reports [io.EOF] once the payload is consumed. Any read
-	// error from src must be returned directly or wrapped with %w. The transport
-	// drains any unread bytes once it returns.
+	// that message and reports [io.EOF] once the payload is consumed. If the
+	// payload ends before a complete message can be unmarshaled, return an
+	// error that matches [io.ErrUnexpectedEOF]. Any other read error from src
+	// must be returned directly or wrapped with %w. The transport drains any
+	// unread bytes once it returns.
 	UnmarshalRead(ctx context.Context, src io.Reader, msg any) error
 }
 
@@ -822,7 +824,9 @@ type Compressor interface {
 	// Decompress returns a reader for the decompressed form of src. Closing
 	// the reader releases resources without closing src. Callers must close
 	// the reader exactly once, even if it was not fully consumed, and must not
-	// use it after Close.
+	// use it after Close. If src ends before the compressed data is complete,
+	// Decompress or the reader should return an error that matches
+	// [io.ErrUnexpectedEOF].
 	Decompress(src io.Reader) (io.ReadCloser, error)
 }
 

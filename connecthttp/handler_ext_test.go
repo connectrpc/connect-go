@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -779,4 +780,21 @@ type successPingServer struct {
 
 func (successPingServer) Ping(context.Context, *pingv1.PingRequest) (*pingv1.PingResponse, error) {
 	return &pingv1.PingResponse{}, nil
+}
+
+func TestHandler_GetParsesQuery(t *testing.T) {
+	t.Parallel()
+	srv := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(srv, successPingServer{})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	request := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodGet,
+		pingv1connect.PingServicePingProcedure+"?encoding=json&message=%7B%7D&connect=v1",
+		http.NoBody,
+	)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	assert.Equal(t, recorder.Code, http.StatusOK)
 }
