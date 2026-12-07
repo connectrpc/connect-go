@@ -17,6 +17,8 @@ package connecthttp
 import (
 	"errors"
 	"io"
+	"net/url"
+	"sync"
 
 	"connectrpc.com/connect/v2"
 )
