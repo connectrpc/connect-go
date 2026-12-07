@@ -38,11 +38,16 @@ const (
 	envelopePrefixSize = 5
 )
 
+// errSpecialEnvelope is an internal marker that an unmarshaler returns after
+// reading a valid message with protocol-specific flags, such as a Connect
+// end-stream message or gRPC-Web trailers, which ends the stream. Callers
+// never see it: wrapIfUncoded converts it to an unwrapped io.EOF. It is a
+// shared var so that the end of each stream doesn't allocate a new error.
 var errSpecialEnvelope = connect.Errorf(
 	connect.CodeUnknown,
 	"final message has protocol-specific flags: %s",
 	io.EOF,
-).WithCause(io.EOF) // User code checks for end of stream with errors.Is(err, io.EOF).
+).WithCause(io.EOF)
 
 type envelopeWriter struct {
 	ctx              context.Context //nolint:containedctx
@@ -69,7 +74,7 @@ func (w *envelopeWriter) Marshal(message any) *connect.Error {
 	defer bufferpool.Put(buffer)
 	padEnvelope(buffer)
 	if err := w.codec.MarshalWrite(w.ctx, buffer, message); err != nil {
-		return connect.Errorf(connect.CodeInternal, "marshal message: %s", err).WithCause(err)
+		return codecError(connect.CodeInternal, "marshal message", err)
 	}
 	return w.Write(0, buffer)
 }
@@ -262,7 +267,7 @@ func (r *envelopeReader) unmarshal(buffer *bytes.Buffer, message any) *connect.E
 		return nil
 	}
 	if err := r.codec.UnmarshalRead(r.ctx, buffer, message); err != nil {
-		return connect.Errorf(connect.CodeInvalidArgument, "unmarshal message: %s", err).WithCause(err)
+		return codecError(connect.CodeInvalidArgument, "unmarshal message", err)
 	}
 	return nil
 }

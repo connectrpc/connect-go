@@ -27,7 +27,7 @@ import (
 // response headers to the network with the first call to Send. Any subsequent
 // mutations are effectively no-ops. Handlers may mutate response trailers at
 // any time before returning. When the client has finished sending data,
-// Receive returns an error wrapping [io.EOF]. Handlers should check for this
+// Receive returns an error matching [io.EOF]. Handlers should check for this
 // using the standard library's [errors.Is].
 //
 // Headers and trailers beginning with "Connect-" and "Grpc-" are reserved for
@@ -35,8 +35,8 @@ import (
 // shouldn't write them.
 //
 // streamingHandlerConn implementations provided by this module guarantee that
-// all returned errors can be cast to [*connect.Error] using the standard library's
-// [errors.As].
+// all returned errors other than io.EOF can be cast to [*connect.Error] using
+// the standard library's [errors.As].
 //
 // streamingHandlerConn implementations provided by this module support limited
 // concurrent use: the read side (Receive, RequestHeader) may be called
