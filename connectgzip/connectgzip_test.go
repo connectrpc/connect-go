@@ -16,11 +16,29 @@ package connectgzip_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectgzip"
 )
+
+// TestDecompressEmptyIsUnexpectedEOF verifies that compressed data with no
+// bytes is reported as incomplete, not as io.EOF, which callers treat as the
+// clean end of a stream. It runs twice so the second call can reuse a pooled
+// reader.
+func TestDecompressEmptyIsUnexpectedEOF(t *testing.T) {
+	t.Parallel()
+	comp := connectgzip.New()
+	for range 2 {
+		_, err := comp.Decompress(bytes.NewReader(nil))
+		if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			t.Fatalf("Decompress(empty) = %v, want an error that matches io.ErrUnexpectedEOF and not io.EOF", err)
+		}
+		// Return a reader to the pool, so the next Decompress resets it.
+		_ = decompress(t, comp, compress(t, comp, []byte("x")))
+	}
+}
 
 func TestRoundTrip(t *testing.T) {
 	t.Parallel()

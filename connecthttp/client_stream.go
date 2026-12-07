@@ -17,6 +17,8 @@ package connecthttp
 import (
 	"errors"
 	"io"
+	"net/url"
+	"sync"
 
 	"connectrpc.com/connect/v2"
 )
@@ -76,13 +78,13 @@ func (s *connectUnaryClientStream) Send(msg any) error {
 	}
 	s.sentOnce = true
 	s.flushHeader()
-	return s.conn.Send(msg)
+	return wrapIfUncoded(s.conn.Send(msg))
 }
 
 func (s *connectUnaryClientStream) CloseSend() error {
 	s.sendClosed = true
 	s.flushHeader()
-	return s.conn.CloseRequest()
+	return wrapIfUncoded(s.conn.CloseRequest())
 }
 
 func (s *connectUnaryClientStream) Receive(dst any) error {
@@ -96,9 +98,9 @@ func (s *connectUnaryClientStream) Receive(dst any) error {
 // receiveUnaryResponse reads the single response message, mapping a cardinality
 // violation to CodeUnimplemented, then syncs trailers and closes the response.
 func receiveUnaryResponse(conn streamingClientConn, dst any, info *connect.CallInfo) error {
-	err := conn.Receive(dst)
+	err := wrapIfUncoded(conn.Receive(dst))
 	if err == nil {
-		if drainErr := conn.Receive(dst); drainErr == nil {
+		if drainErr := wrapIfUncoded(conn.Receive(dst)); drainErr == nil {
 			err = connect.Errorf(connect.CodeUnimplemented, "unary stream has multiple messages")
 		} else if !errors.Is(drainErr, io.EOF) {
 			err = drainErr
@@ -117,7 +119,7 @@ func receiveUnaryResponse(conn streamingClientConn, dst any, info *connect.CallI
 func (s *connectUnaryClientStream) Close() error {
 	err := s.conn.CloseResponse()
 	_ = s.conn.CloseRequest()
-	return err
+	return wrapIfUncoded(err)
 }
 
 // connectStreamingClientStream adapts a streaming [streamingClientConn] to [connect.ClientStream].
@@ -127,38 +129,40 @@ type connectStreamingClientStream struct {
 	protoClient protocolClient
 	streamType  connect.StreamType
 
-	headerFlushed bool
-	syncedHeader  bool
-	rxErr         error // returned by Receive once the stream has ended
+	headerOnce     sync.Once
+	syncedHeader   bool
+	receiveStarted bool
+	rxErr          error // returned by Receive once the stream has ended
 }
 
 // flushHeader merges request metadata, then writes protocol headers.
 func (s *connectStreamingClientStream) flushHeader() {
-	if s.headerFlushed {
-		return
-	}
-	s.headerFlushed = true
-	header := s.conn.RequestHeader()
-	if s.info != nil {
-		toHTTPHeader(header, s.info.RequestHeader())
-	}
-	s.protoClient.WriteRequestHeader(s.streamType, header)
+	s.headerOnce.Do(func() {
+		header := s.conn.RequestHeader()
+		if s.info != nil {
+			toHTTPHeader(header, s.info.RequestHeader())
+		}
+		s.protoClient.WriteRequestHeader(s.streamType, header)
+	})
 }
 
 // SendHeaders opens the stream without sending a message.
 func (s *connectStreamingClientStream) SendHeaders() error {
 	s.flushHeader()
-	return s.conn.Send(nil)
+	if s.streamType&connect.StreamTypeClient == 0 {
+		return nil
+	}
+	return wrapIfUncoded(s.conn.Send(nil))
 }
 
 func (s *connectStreamingClientStream) Send(msg any) error {
 	s.flushHeader()
-	return s.conn.Send(msg)
+	return wrapIfUncoded(s.conn.Send(msg))
 }
 
 func (s *connectStreamingClientStream) CloseSend() error {
 	s.flushHeader()
-	return s.conn.CloseRequest()
+	return wrapIfUncoded(s.conn.CloseRequest())
 }
 
 func (s *connectStreamingClientStream) Receive(dst any) error {
@@ -173,7 +177,10 @@ func (s *connectStreamingClientStream) Receive(dst any) error {
 		}
 		return err
 	}
-	err := s.conn.Receive(dst)
+	err := s.startRequest()
+	if err == nil {
+		err = wrapIfUncoded(s.conn.Receive(dst))
+	}
 	if !s.syncedHeader && s.info != nil {
 		fromHTTPHeader(s.info.ResponseHeader(), s.conn.ResponseHeader())
 		s.syncedHeader = true
@@ -189,24 +196,29 @@ func (s *connectStreamingClientStream) Receive(dst any) error {
 	return err
 }
 
+// startRequest starts the request on the first Receive if no Send has.
+func (s *connectStreamingClientStream) startRequest() error {
+	if s.receiveStarted {
+		return nil
+	}
+	s.receiveStarted = true
+	return s.SendHeaders()
+}
+
 func (s *connectStreamingClientStream) Close() error {
 	// Close the response first: it aborts the call, so closing the request
 	// after it doesn't send a request that was never started.
 	err := s.conn.CloseResponse()
 	_ = s.conn.CloseRequest()
-	return err
+	return wrapIfUncoded(err)
 }
 
-// newProtocolClient builds a v1 protocol client for spec from the transport's
-// resolved options, adapting the v2 codec/compressors to the in-package types.
-func (t *transport) newProtocolClient(spec connect.Spec, opts *options) (protocolClient, error) {
+func (t *transport) newProtocolClient(opts *options, procedureURL *url.URL) (protocolClient, error) {
 	proto, err := selectClientProtocol(opts.protocol)
 	if err != nil {
 		return nil, err
 	}
 	codecs := newReadOnlyCodecs(opts.codecs)
-	procedureURL := *t.baseURLPtr
-	procedureURL.Path = joinURLPath(t.baseURLPtr.Path, spec.Procedure)
 	return proto.NewClient(&protocolClientParams{
 		CompressionName:  opts.sendCompressor,
 		CompressionPools: newReadOnlyCompressionPools(opts.compressors),
@@ -214,7 +226,7 @@ func (t *transport) newProtocolClient(spec connect.Spec, opts *options) (protoco
 		Protobuf:         codecs.Protobuf(),
 		CompressMinBytes: opts.compressMinBytes,
 		HTTPClient:       t.httpClient,
-		URL:              &procedureURL,
+		URL:              procedureURL,
 		ReadMaxBytes:     opts.readMaxBytes,
 		SendMaxBytes:     opts.sendMaxBytes,
 		EnableGet:        opts.getEnabled,
