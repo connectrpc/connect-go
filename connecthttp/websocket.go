@@ -127,10 +127,13 @@ var (
 // has no effect when combined with [WithGRPC] or [WithGRPCWeb]. Use
 // [WithConditionalOptions] to enable it for some procedures.
 //
-// Request metadata travels in the first WebSocket message. A server accepts
-// only the header names set with [WithWebSocketAllowedHeaders]. Any other
-// name fails the RPC. HTTP middleware sees only the handshake. Authenticate
-// RPCs in a [connect.ServerInterceptor] or in the procedure.
+// Browsers can't set headers on the WebSocket handshake. Clients send the
+// request headers of an RPC in the first WebSocket message instead. A server
+// accepts only the request headers listed with [WithWebSocketAllowedHeaders].
+// HTTP middleware sees only the handshake. Authenticate RPCs in a
+// [connect.ServerInterceptor] or in the procedure. A server rejects
+// handshakes from web pages on other origins unless they are listed with
+// [WithWebSocketAllowedOrigins].
 //
 // The handshake uses HTTP/1.1. An HTTP/2-only client can't dial.
 //
@@ -159,25 +162,42 @@ func WithWebSocket() Option {
 	return websocketOption{}
 }
 
-// WithWebSocketAllowedHeaders sets the header names a WebSocket client may
-// send in its Leading-Metadata message, the first WebSocket message. It
-// doesn't affect the headers of the handshake request.
+// WithWebSocketAllowedHeaders sets the request headers a server accepts from
+// clients over WebSocket, much like AllowedHeaders in a CORS configuration.
+// Browsers can't set headers on the WebSocket handshake. Clients send the
+// request headers of an RPC in the first WebSocket message instead. A request
+// header that isn't on the list fails the RPC with [connect.CodeInternal].
 //
-// The list is empty by default. Names are exact and case-insensitive. Reserved
-// names, such as Cookie or any Connect- name, are never accepted.
+// The list applies only to RPCs over WebSocket. It doesn't affect RPCs over
+// HTTP or the headers of the handshake itself, such as cookies. A listed
+// header replaces the handshake header of the same name.
 //
-// A listed name's values replace the handshake headers of that name. Don't
-// list a header that a proxy sets to convey identity. A client could forge
-// it.
+// The list is empty by default. Names are compared ignoring case, and there
+// are no wildcards. Reserved names, such as Cookie or any name starting with
+// Connect-, are never accepted.
+//
+// Any client can set a header on the list. Don't list a header that a proxy
+// sets to convey identity, such as the user header of an authenticating
+// proxy.
 //
 // The option replaces any previously configured list.
 func WithWebSocketAllowedHeaders(names ...string) Option {
 	return websocketAllowedHeadersOption(names)
 }
 
-// WithWebSocketAllowedOrigins sets the origins that may open a WebSocket
-// from another origin. The list is empty by default. Same-origin handshakes
-// and handshakes without an Origin header are always accepted.
+// WithWebSocketAllowedOrigins sets the origins of web pages that may call the
+// server over WebSocket when they are served from another origin, much like
+// AllowedOrigins in a CORS configuration. CORS doesn't apply to WebSocket, and
+// browsers send the user's cookies with the handshake without a preflight.
+// For RPCs over HTTP, configure CORS in HTTP middleware as usual.
+//
+// By default a server accepts a handshake only if the host in its Origin
+// header matches the host of the request. It rejects other handshakes with
+// HTTP status 403. Handshakes without an Origin header don't come from
+// browsers and are always accepted. List your web application's origin if it
+// is served from another origin, or if a proxy in front of the server
+// rewrites Host. Every listed origin can open streams with the user's
+// cookies.
 //
 // On a TLS connection a same-origin Origin must use https. Behind a proxy
 // that terminates TLS the server can't check the scheme. Serve the host with
