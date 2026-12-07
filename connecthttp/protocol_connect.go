@@ -161,7 +161,11 @@ func (h *connectHandler) NewConn(
 	info *connect.CallInfo,
 ) (handlerConnCloser, bool) {
 	ctx := request.Context()
-	query := request.URL.Query()
+	// Only GET requests carry the message and options in the query.
+	var query url.Values
+	if request.Method == http.MethodGet {
+		query = request.URL.Query()
+	}
 	// We need to parse metadata before entering the interceptor stack; we'll
 	// send the error to the client later on.
 	var contentEncoding, acceptEncoding string
@@ -186,7 +190,7 @@ func (h *connectHandler) NewConn(
 	}
 	if failed == nil {
 		required := h.RequireConnectProtocolHeader && (h.spec.StreamType == connect.StreamTypeUnary)
-		failed = connectCheckProtocolVersion(request, required)
+		failed = connectCheckProtocolVersion(request, query, required)
 	}
 
 	var requestBody io.ReadCloser
@@ -254,7 +258,6 @@ func (h *connectHandler) NewConn(
 	peer := peer{
 		Addr:     request.RemoteAddr,
 		Protocol: connect.ProtocolNameConnect,
-		Query:    query,
 	}
 	if h.spec.StreamType == connect.StreamTypeUnary {
 		conn = &connectUnaryHandlerConn{
@@ -1460,10 +1463,10 @@ func connectValidateStreamResponseContentType(requestCodecName string, streamTyp
 	return nil
 }
 
-func connectCheckProtocolVersion(request *http.Request, required bool) *connect.Error {
+func connectCheckProtocolVersion(request *http.Request, query url.Values, required bool) *connect.Error {
 	switch request.Method {
 	case http.MethodGet:
-		version := request.URL.Query().Get(connectUnaryConnectQueryParameter)
+		version := query.Get(connectUnaryConnectQueryParameter)
 		if version == "" && required {
 			return connect.Errorf(connect.CodeInvalidArgument, "missing required query parameter: set %s to %q", connectUnaryConnectQueryParameter, connectUnaryConnectQueryValue)
 		} else if version != "" && version != connectUnaryConnectQueryValue {
