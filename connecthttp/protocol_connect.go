@@ -144,9 +144,8 @@ func (*connectHandler) SetTimeout(request *http.Request) (context.Context, conte
 
 func (h *connectHandler) CanHandlePayload(request *http.Request, contentType string) bool {
 	if request.Method == http.MethodGet {
-		// ParseForm caches the parsed query on the request for NewConn.
-		_ = request.ParseForm()
-		codecName := request.Form.Get(connectUnaryEncodingQueryParameter)
+		query := request.URL.Query()
+		codecName := query.Get(connectUnaryEncodingQueryParameter)
 		contentType = connectContentTypeForCodecName(
 			h.spec.StreamType,
 			codecName,
@@ -165,8 +164,7 @@ func (h *connectHandler) NewConn(
 	// Only GET requests carry the message and options in the query.
 	var query url.Values
 	if request.Method == http.MethodGet {
-		_ = request.ParseForm()
-		query = request.Form
+		query = request.URL.Query()
 	}
 	// We need to parse metadata before entering the interceptor stack; we'll
 	// send the error to the client later on.
@@ -192,7 +190,7 @@ func (h *connectHandler) NewConn(
 	}
 	if failed == nil {
 		required := h.RequireConnectProtocolHeader && (h.spec.StreamType == connect.StreamTypeUnary)
-		failed = connectCheckProtocolVersion(request, required)
+		failed = connectCheckProtocolVersion(request, query, required)
 	}
 
 	var requestBody io.ReadCloser
@@ -1458,10 +1456,10 @@ func connectValidateStreamResponseContentType(requestCodecName string, streamTyp
 	return nil
 }
 
-func connectCheckProtocolVersion(request *http.Request, required bool) *connect.Error {
+func connectCheckProtocolVersion(request *http.Request, query url.Values, required bool) *connect.Error {
 	switch request.Method {
 	case http.MethodGet:
-		version := request.URL.Query().Get(connectUnaryConnectQueryParameter)
+		version := query.Get(connectUnaryConnectQueryParameter)
 		if version == "" && required {
 			return connect.Errorf(connect.CodeInvalidArgument, "missing required query parameter: set %s to %q", connectUnaryConnectQueryParameter, connectUnaryConnectQueryValue)
 		} else if version != "" && version != connectUnaryConnectQueryValue {
