@@ -463,7 +463,7 @@ func websocketServe(
 	}
 	go stream.heartbeat() //nolint:contextcheck // the stream holds ctx
 	fromHTTPHeader(info.RequestHeader(), header)
-	stream.finish(ctx, scrubHandlerError(server.Call(ctx, spec.Procedure, info, stream)))
+	stream.finish(ctx, scrubHandlerError(ctx, server.Call(ctx, spec.Procedure, info, stream)))
 }
 
 // heartbeat pings the client after websocketPingInterval without a write.
