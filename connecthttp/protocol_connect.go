@@ -316,7 +316,7 @@ func (h *connectHandler) NewConn(
 			responseTrailer: make(http.Header),
 		}
 	}
-	conn = wrapHandlerConnWithCodedErrors(conn)
+	conn = wrapHandlerConnWithCodedErrors(ctx, conn)
 
 	if failed != nil {
 		// Negotiation failed, so we can't establish a stream.

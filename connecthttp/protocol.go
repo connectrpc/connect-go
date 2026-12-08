@@ -195,11 +195,13 @@ func (hc *errorTranslatingHandlerConnCloser) getHTTPMethod() string {
 // wrapHandlerConnWithCodedErrors ensures that we (1) scrub handler errors
 // before writing them to the network, and (2) return *Errors (or io.EOF) from
 // all exported APIs.
-func wrapHandlerConnWithCodedErrors(conn handlerConnCloser) handlerConnCloser {
+func wrapHandlerConnWithCodedErrors(ctx context.Context, conn handlerConnCloser) handlerConnCloser {
 	return &errorTranslatingHandlerConnCloser{
 		handlerConnCloser: conn,
-		toWire:            scrubHandlerError,
-		fromWire:          wrapIfUncoded,
+		toWire: func(err error) error {
+			return scrubHandlerError(ctx, err)
+		},
+		fromWire: wrapIfUncoded,
 	}
 }
 
