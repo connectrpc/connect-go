@@ -217,6 +217,13 @@ func (d *duplexHTTPCall) CloseWrite() error {
 	// it remains nil and we fall back to closing whatever request body was
 	// attached (typically http.NoBody or a payloadCloser set by sendUnary).
 	if d.requestBodyWriter != nil {
+		// A canceled call must not end the request body cleanly: the server
+		// would read a clean end of input instead of a cancellation. Closing
+		// with the error makes net/http abort the request instead (RST_STREAM
+		// on HTTP/2, a dropped connection on HTTP/1.1).
+		if err := d.request.Context().Err(); err != nil {
+			return d.requestBodyWriter.CloseWithError(err)
+		}
 		return d.requestBodyWriter.Close()
 	}
 	return d.request.Body.Close()
