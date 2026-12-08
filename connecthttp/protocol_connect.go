@@ -540,6 +540,7 @@ func (cc *connectUnaryClientConn) validateResponse(response *http.Response) *con
 		)
 	}
 	cc.unmarshaler.compressionPool = cc.compressionPools.Get(compression)
+	cc.unmarshaler.contentLength = response.ContentLength
 	if cc.info != nil {
 		cc.info.ResponseEncoding = encodingOrIdentity(compression)
 	}
@@ -1134,6 +1135,12 @@ func (m *connectUnaryRequestMarshaler) writeWithGet(url *url.URL) {
 	*m.duplexCall.URL() = *url
 }
 
+// maxReadSizeHint caps the buffer capacity reserved up front from a declared
+// Content-Length, so a response that declares a huge length can't force a huge
+// allocation before its bytes arrive. Larger bodies still read correctly: the
+// buffer grows past the hint as usual.
+const maxReadSizeHint = 256 * 1024 * 1024 // 256MiB
+
 type connectUnaryUnmarshaler struct {
 	ctx             context.Context //nolint:containedctx
 	reader          io.Reader
@@ -1142,6 +1149,29 @@ type connectUnaryUnmarshaler struct {
 	alreadyRead     bool
 	readMaxBytes    int
 	stats           *connect.MessageStats
+	// contentLength is the declared length of the body on the wire (compressed,
+	// if compression is in use), or a value <= 0 if unknown. It only sizes the
+	// read buffer: limits are enforced against the bytes actually read.
+	contentLength int64
+}
+
+// readSizeHint returns the capacity to reserve for reading the body, or zero
+// to let the buffer grow as it reads.
+func (u *connectUnaryUnmarshaler) readSizeHint() int {
+	hint := u.contentLength
+	if hint <= 0 {
+		return 0
+	}
+	if u.readMaxBytes > 0 && hint > int64(u.readMaxBytes) {
+		// The read will fail with CodeResourceExhausted once it passes the
+		// limit; don't reserve memory for it.
+		return 0
+	}
+	hint = min(hint, maxReadSizeHint)
+	// bytes.Buffer.ReadFrom grows the buffer whenever less than bytes.MinRead
+	// is free, including before the read that observes io.EOF. Reserve that
+	// much extra so an exactly sized body doesn't double the buffer.
+	return int(hint) + bytes.MinRead
 }
 
 func (u *connectUnaryUnmarshaler) Unmarshal(message any) *connect.Error {
@@ -1156,6 +1186,7 @@ func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(cont
 	u.alreadyRead = true
 	data := bufferpool.Get()
 	defer bufferpool.Put(data)
+	data.Grow(u.readSizeHint())
 	reader := u.reader
 	if u.readMaxBytes > 0 && int64(u.readMaxBytes) < math.MaxInt64 {
 		reader = io.LimitReader(u.reader, int64(u.readMaxBytes)+1)
