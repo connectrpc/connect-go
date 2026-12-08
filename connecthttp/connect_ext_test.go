@@ -5210,6 +5210,86 @@ func TestReceiveAfterOversizedMessage(t *testing.T) {
 	})
 }
 
+func TestOversizedEnvelopeNotRead(t *testing.T) {
+	t.Parallel()
+	const readMaxBytes = 1024
+	const uncompressed = 0
+	partialPayload := []byte{1, 2, 3}
+	oversized := binary.BigEndian.AppendUint32([]byte{uncompressed}, math.MaxUint32)
+	oversized = append(oversized, partialPayload...)
+	protocols := []struct {
+		name, contentType string
+		options           []connecthttp.Option
+	}{
+		{"connect", "application/connect+proto", nil},
+		{"grpc", "application/grpc", []connecthttp.Option{connecthttp.WithGRPC()}},
+		{"grpcweb", "application/grpc-web+proto", []connecthttp.Option{connecthttp.WithGRPCWeb()}},
+	}
+	t.Run("handler", func(t *testing.T) {
+		t.Parallel()
+		for _, protocol := range protocols {
+			t.Run(protocol.name, func(t *testing.T) {
+				t.Parallel()
+				received := make(chan []connect.Code, 1)
+				srv := connect.NewServer()
+				pingv1connect.RegisterPingServiceHandler(srv, &pluggablePingServer{
+					sum: func(_ context.Context, stream pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
+						_, firstErr := stream.Receive()
+						_, secondErr := stream.Receive()
+						received <- []connect.Code{connect.CodeOf(firstErr), connect.CodeOf(secondErr)}
+						return nil, firstErr
+					},
+				})
+				mux := http.NewServeMux()
+				connecthttp.Mount(mux, srv, connecthttp.WithReadMaxBytes(readMaxBytes))
+				server := memhttptest.NewServer(t, mux)
+
+				bodyReader, bodyWriter := io.Pipe()
+				t.Cleanup(func() { _ = bodyWriter.Close() })
+				go func() {
+					_, _ = bodyWriter.Write(oversized)
+				}()
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL()+pingv1connect.PingServiceSumProcedure, bodyReader)
+				assert.Nil(t, err)
+				request.Header.Set("Content-Type", protocol.contentType)
+				response, err := server.Client().Do(request)
+				if err != nil {
+					t.Fatalf("Do: %v", err)
+				}
+				defer response.Body.Close()
+				assert.Equal(t, <-received, []connect.Code{connect.CodeResourceExhausted, connect.CodeResourceExhausted})
+			})
+		}
+	})
+	t.Run("client", func(t *testing.T) {
+		t.Parallel()
+		for _, protocol := range protocols {
+			t.Run(protocol.name, func(t *testing.T) {
+				t.Parallel()
+				server := memhttptest.NewServer(t, http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+					responseWriter.Header().Set("Content-Type", protocol.contentType)
+					_, _ = responseWriter.Write(oversized)
+					_ = http.NewResponseController(responseWriter).Flush()
+					<-request.Context().Done()
+				}))
+				client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+					server.Client(), server.URL(), append(protocol.options, connecthttp.WithReadMaxBytes(readMaxBytes))...,
+				)))
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				stream, err := client.CountUp(ctx, &pingv1.CountUpRequest{Number: 1})
+				assert.Nil(t, err)
+				defer stream.Close()
+				_, err = stream.Receive()
+				assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted, assert.Sprintf("Receive: %v", err))
+				assert.Nil(t, ctx.Err(), assert.Sprintf("client read the oversized message until the deadline"))
+			})
+		}
+	})
+}
+
 // TestStreamEndOfStream verifies that both sides of a stream report a clean
 // end the same way.
 func TestStreamEndOfStream(t *testing.T) {
