@@ -80,6 +80,7 @@ func newWebSocketClientConfig(
 
 // websocketClientStream's send and receive sides may run concurrently.
 type websocketClientStream struct {
+	callerCtx      context.Context //nolint:containedctx // classifies Send errors
 	ctx            context.Context //nolint:containedctx // the stream is the RPC's lifetime
 	ioCtx          context.Context //nolint:containedctx // ends shortly after ctx, see websocketGraceContext
 	cancel         context.CancelFunc
@@ -113,9 +114,11 @@ func newWebSocketClientStream(
 	info.Codec = config.codec.Name()
 	info.RequestEncoding = connect.CompressionNameIdentity
 	info.ResponseEncoding = connect.CompressionNameIdentity
+	callerCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	ioCtx, _ := websocketGraceContext(ctx)
 	stream := &websocketClientStream{
+		callerCtx:      callerCtx,
 		ctx:            ctx,
 		ioCtx:          ioCtx,
 		cancel:         cancel,
@@ -131,11 +134,18 @@ func newWebSocketClientStream(
 
 func (s *websocketClientStream) SendHeaders() error {
 	_, err := s.dial()
-	return err
+	return toRemoteError(err)
 }
 
 // Send returns io.EOF once the connection is closing. Receive reports why.
 func (s *websocketClientStream) Send(msg any) error {
+	return toRemoteError(s.send(msg))
+}
+
+func (s *websocketClientStream) send(msg any) error {
+	if err := s.callerCtx.Err(); err != nil {
+		return wrapIfContextError(err)
+	}
 	if s.sendClosed || s.ctx.Err() != nil {
 		return io.EOF
 	}
@@ -151,16 +161,17 @@ func (s *websocketClientStream) Send(msg any) error {
 	if err := conn.Write(s.ioCtx, websocketBodyType(s.config.codec.Name()), body.Bytes()); err != nil {
 		return io.EOF
 	}
+	s.info.SendStats = connect.MessageStats{Size: body.Len() - 1}
 	return nil
 }
 
 func (s *websocketClientStream) CloseSend() error {
+	if s.sendClosed || s.ctx.Err() != nil {
+		return nil //nolint:nilerr // Receive reports the context error
+	}
 	conn, err := s.dial()
 	if err != nil {
-		return err
-	}
-	if s.sendClosed || s.ctx.Err() != nil {
-		return nil //nolint:nilerr // the context error is reported by Receive
+		return toRemoteError(err)
 	}
 	s.sendClosed = true
 	_ = conn.Write(s.ioCtx, websocket.MessageText, []byte{websocketMarkerClientEndStream})
@@ -172,8 +183,8 @@ func (s *websocketClientStream) Receive(msg any) error {
 		return s.receiveErr
 	}
 	if _, err := s.dial(); err != nil {
-		s.receiveErr = err
-		return err
+		s.receiveErr = toRemoteError(err)
+		return s.receiveErr
 	}
 	var err error
 	if s.singleResponse {
@@ -185,7 +196,6 @@ func (s *websocketClientStream) Receive(msg any) error {
 		err = s.receive(msg)
 	}
 	if err != nil {
-		s.receiveErr = err
 		closeCode := websocketStatusClientError
 		switch {
 		case errors.Is(err, errWebSocketCompressedTooBig):
@@ -193,6 +203,8 @@ func (s *websocketClientStream) Receive(msg any) error {
 		case errors.Is(err, errWebSocketInvalidUTF8):
 			closeCode = websocket.StatusInvalidFramePayloadData
 		}
+		err = toRemoteError(err)
+		s.receiveErr = err
 		s.release(closeCode, websocketCloseReason(err.Error()))
 	}
 	return err
@@ -338,6 +350,7 @@ func (s *websocketClientStream) receive(msg any) error {
 			}
 			fromHTTPHeader(s.info.ResponseHeader(), header)
 		case websocketMarkerBody:
+			s.info.ReceiveStats = connect.MessageStats{Size: buffer.Len()}
 			if err := s.config.codec.UnmarshalRead(s.ctx, buffer, msg); err != nil {
 				return newWebSocketDecodeError(err)
 			}

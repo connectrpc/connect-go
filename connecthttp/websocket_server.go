@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
@@ -97,6 +98,7 @@ func (s *websocketServerStream) Send(msg any) error {
 	if err := s.write(s.ioCtx, websocketBodyType(s.codec.Name()), body.Bytes()); err != nil {
 		return s.writeError(err)
 	}
+	s.info.SendStats = connect.MessageStats{Size: body.Len() - 1}
 	return nil
 }
 
@@ -122,6 +124,7 @@ func (s *websocketServerStream) Receive(msg any) error {
 	if message.marker != websocketMarkerBody {
 		return s.fail(newWebSocketProtocolError("unexpected %c message from client", message.marker))
 	}
+	s.info.ReceiveStats = connect.MessageStats{Size: message.buffer.Len()}
 	if err := s.codec.UnmarshalRead(s.ctx, message.buffer, msg); err != nil {
 		return s.fail(newWebSocketDecodeError(err))
 	}
@@ -277,6 +280,7 @@ func (s *websocketServerStream) read(readMaxBytes int) {
 		}
 		if err != nil {
 			bufferpool.Put(buffer)
+			s.drain()
 			return
 		}
 		if marker == websocketMarkerLeadingMetadata {
@@ -292,6 +296,20 @@ func (s *websocketServerStream) read(readMaxBytes int) {
 		case s.messages <- websocketMessage{marker: marker, buffer: buffer}:
 		case <-s.ctx.Done():
 			bufferpool.Put(buffer)
+			s.drain()
+			return
+		}
+	}
+}
+
+// drain discards messages until the connection ends, so the client's writes
+// don't block finish's.
+func (s *websocketServerStream) drain() {
+	buffer := bufferpool.Get()
+	defer bufferpool.Put(buffer)
+	for {
+		buffer.Reset()
+		if _, err := websocketReadMessage(s.readCtx, s.conn, s.counter, buffer); err != nil {
 			return
 		}
 	}
@@ -392,6 +410,11 @@ func websocketServe(
 		http.Error(responseWriter, "request Origin must use https on a TLS connection", http.StatusForbidden)
 		return
 	}
+	// coder writes 101 before it hijacks, so refuse up front.
+	if !websocketCanHijack(responseWriter) {
+		websocketRefuse(responseWriter, connect.Errorf(connect.CodeInternal, "%T does not implement http.Hijacker", responseWriter))
+		return
+	}
 	hijacker := &websocketHijacker{ResponseWriter: responseWriter}
 	hijacker.counter.setReadLimit(-1)
 	// Accept checks the Origin and writes 403 for a cross-origin handshake
@@ -441,6 +464,7 @@ func websocketServe(
 	stream.compressed, _ = websocketNegotiatedDeflate(responseWriter.Header())
 	// M is bounded like HTTP headers, whatever the message read limit.
 	stream.setReadLimit(websocketReadLimit(http.DefaultMaxHeaderBytes))
+	go stream.read(opts.readMaxBytes)
 	if spec.StreamType&connect.StreamTypeClient == 0 {
 		stream.finish(ctx, connect.NewError(connect.CodeUnimplemented, "WebSocket supports only client and bidi streaming RPCs"))
 		return
@@ -449,7 +473,6 @@ func websocketServe(
 		stream.finish(ctx, timeoutErr)
 		return
 	}
-	go stream.read(opts.readMaxBytes)
 	metadata, metadataKeys, err := stream.receiveMetadata()
 	if err != nil {
 		stream.finish(ctx, err)
@@ -513,6 +536,33 @@ func (h *websocketHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	h.conn = conn
 	h.counting = websocketCountingConn{Conn: conn, counter: &h.counter}
 	return &h.counting, readWriter, nil
+}
+
+// websocketCanHijack reports whether [http.ResponseController] can hijack
+// responseWriter.
+func websocketCanHijack(responseWriter http.ResponseWriter) bool {
+	for {
+		switch writer := responseWriter.(type) {
+		case http.Hijacker:
+			return true
+		case interface{ Unwrap() http.ResponseWriter }:
+			responseWriter = writer.Unwrap()
+		default:
+			return false
+		}
+	}
+}
+
+// websocketRefuse refuses the handshake with a Connect JSON error body.
+func websocketRefuse(responseWriter http.ResponseWriter, err *connect.Error) {
+	data, marshalErr := json.Marshal(newConnectWireError(err))
+	if marshalErr != nil {
+		http.Error(responseWriter, err.Message(), connectCodeToHTTP(err.Code()))
+		return
+	}
+	setHeaderCanonical(responseWriter.Header(), headerContentType, connectUnaryContentTypeJSON)
+	responseWriter.WriteHeader(connectCodeToHTTP(err.Code()))
+	_, _ = responseWriter.Write(data)
 }
 
 // websocketRequestHeader validates the metadata and builds the RPC's

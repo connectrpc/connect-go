@@ -431,7 +431,7 @@ func websocketReadLimit(readMaxBytes int) int64 {
 func websocketMarshalBody(ctx context.Context, dst *bytes.Buffer, codec connect.Codec, msg any, sendMaxBytes int) error {
 	dst.WriteByte(websocketMarkerBody)
 	if err := codec.MarshalWrite(ctx, dst, msg); err != nil {
-		return connect.Errorf(connect.CodeInternal, "marshal message: %s", err).WithCause(err)
+		return codecError(connect.CodeInternal, "marshal message", err)
 	}
 	if size := dst.Len() - 1; sendMaxBytes > 0 && size > sendMaxBytes {
 		return connect.Errorf(connect.CodeResourceExhausted, "message size %d exceeds sendMaxBytes %d", size, sendMaxBytes)

@@ -147,6 +147,18 @@ func TestWebSocketRoundTrip(t *testing.T) {
 				_, err = stream.CloseAndReceive()
 				assert.Equal(t, connect.CodeOf(err), connect.CodeCanceled)
 			})
+			t.Run("server_stream_procedure", func(t *testing.T) {
+				t.Parallel()
+				stream, err := newClient(server).CallClientStream(t.Context(), connect.Spec{
+					StreamType: connect.StreamTypeBidi,
+					Procedure:  pingv1connect.PingServiceCountUpProcedure,
+				})
+				assert.Nil(t, err)
+				defer stream.Close()
+				assert.Nil(t, stream.Send(&pingv1.CountUpRequest{Number: 1}))
+				err = stream.Receive(&pingv1.CountUpResponse{})
+				assert.Equal(t, connect.CodeOf(err), connect.CodeUnimplemented)
+			})
 		})
 	}
 }
@@ -660,6 +672,24 @@ func TestWebSocketWire(t *testing.T) {
 	}
 }
 
+func TestWebSocketServerDrainsAfterError(t *testing.T) {
+	t.Parallel()
+	// memhttp's connection is unbuffered, so these writes must not wait on
+	// the server's frames.
+	server := newWebSocketServer(t, &websocketPingServer{behavior: "sleep"})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn := dialWebSocket(t, server, pingv1connect.PingServiceCumSumProcedure, "connectrpc.1+json", nil)
+	err := writeFrames(ctx, conn, textFrame("M[]"), textFrame("C"), textFrame(`B{}`), textFrame(`B{}`))
+	assert.Nil(t, err)
+	got, closeErr := readFrames(ctx, conn)
+	assert.Equal(t, got, []websocketFrame{
+		textFrame("M[]"),
+		textFrame(`S{"error":{"code":"internal","message":"protocol error: B message after C"}}`),
+	})
+	assert.Equal(t, closeErr.Code, websocket.StatusProtocolError)
+}
+
 func TestWebSocketClientProtocolErrors(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -801,7 +831,7 @@ func TestWebSocketClientProtocolErrors(t *testing.T) {
 			if test.wantOK {
 				assert.Nil(t, err)
 			} else {
-				assert.Equal(t, connect.CodeOf(err), wantCode)
+				assertRemote(t, err, wantCode, "call")
 			}
 			if test.closeWith != 0 {
 				return
@@ -1085,10 +1115,8 @@ func TestWebSocketSecureOrigin(t *testing.T) {
 			if test.tls {
 				request.TLS = &tls.ConnectionState{}
 			}
-			// The recorder can't be hijacked, so an accepted handshake gets no
-			// further than the 101.
 			recorder := httptest.NewRecorder()
-			mux.ServeHTTP(recorder, request)
+			mux.ServeHTTP(failingHijacker{recorder}, request)
 			if test.wantForbidden {
 				assert.Equal(t, recorder.Code, http.StatusForbidden)
 			} else {
@@ -1766,7 +1794,7 @@ func TestWebSocketClientDialDropped(t *testing.T) {
 		&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
 	)))
 	_, err := callSum(t.Context(), client)
-	assert.Equal(t, connect.CodeOf(err), connect.CodeUnavailable)
+	assertRemote(t, err, connect.CodeUnavailable, "call")
 	assert.False(t, errors.Is(err, io.EOF))
 }
 
@@ -2230,6 +2258,14 @@ func (p *websocketPingServer) Sum(_ context.Context, stream pingv1connect.PingSe
 		}
 		sum += request.GetNumber()
 	}
+}
+
+type failingHijacker struct {
+	http.ResponseWriter
+}
+
+func (failingHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, http.ErrNotSupported
 }
 
 type websocketFrame struct {
