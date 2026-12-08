@@ -18,6 +18,8 @@ package bufferpool
 
 import (
 	"bytes"
+	"io"
+	"math"
 	"sync"
 )
 
@@ -48,4 +50,44 @@ func Put(buf *bytes.Buffer) {
 		return
 	}
 	pool.Put(buf)
+}
+
+// ReadFrom reads from reader into buf until [io.EOF] and returns the number
+// of bytes read. Like [bytes.Buffer.ReadFrom], it doesn't return [io.EOF].
+//
+// hint is the expected number of bytes, or zero or less if unknown. It is
+// never trusted. A peer that lies about it makes buf at most 2.5 times the
+// bytes it sends.
+func ReadFrom(buf *bytes.Buffer, reader io.Reader, hint int64) (int64, error) {
+	data := buf.Bytes()
+	start := len(data)
+	var limit int64
+	if hint > 0 && hint < math.MaxInt-int64(start) {
+		limit = int64(start) + hint + 1
+	}
+	for {
+		if len(data) == cap(data) {
+			data = grow(data, limit)
+		}
+		n, err := reader.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err != nil {
+			*buf = *bytes.NewBuffer(data)
+			if err == io.EOF {
+				err = nil
+			}
+			return int64(len(data) - start), err
+		}
+	}
+}
+
+func grow(data []byte, limit int64) []byte {
+	next := max(2*cap(data), initialBufferSize)
+	if int64(len(data)) < limit && int64(next)+int64(next/4) >= limit {
+		next = int(limit)
+	}
+	// Unlike make, append reports the capacity the allocator rounded up to.
+	grown := append([]byte(nil), make([]byte, next)...)
+	copy(grown, data)
+	return grown[:len(data)]
 }

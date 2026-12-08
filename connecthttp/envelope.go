@@ -190,7 +190,7 @@ func (r *envelopeReader) Read() (*bytes.Buffer, uint8, *connect.Error) {
 	}
 	// The buffer grows as bytes arrive since size comes from the peer.
 	r.limited = io.LimitedReader{R: r.reader, N: size}
-	readN, err := buffer.ReadFrom(&r.limited)
+	readN, err := bufferpool.ReadFrom(buffer, &r.limited, size)
 	r.bytesRead += readN
 	if readN == size {
 		err = nil // like io.CopyN, ignore an error returned with the last bytes

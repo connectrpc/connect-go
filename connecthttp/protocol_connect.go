@@ -194,6 +194,7 @@ func (h *connectHandler) NewConn(
 	}
 
 	var requestBody io.ReadCloser
+	var requestLength int64
 	var contentType, codecName string
 	if request.Method == http.MethodGet {
 		if failed == nil && !query.Has(connectUnaryEncodingQueryParameter) {
@@ -211,6 +212,7 @@ func (h *connectHandler) NewConn(
 		)
 	} else {
 		requestBody = serverRequestBody{request}
+		requestLength = request.ContentLength
 		contentType = getHeaderCanonical(request.Header, headerContentType)
 		codecName = connectCodecForContentType(
 			h.spec.StreamType,
@@ -283,6 +285,7 @@ func (h *connectHandler) NewConn(
 				compressionPool: h.CompressionPools.Get(requestCompression),
 				readMaxBytes:    h.ReadMaxBytes,
 				stats:           receiveStats,
+				contentLength:   requestLength,
 			},
 			responseTrailer: make(http.Header),
 		}
@@ -540,6 +543,7 @@ func (cc *connectUnaryClientConn) validateResponse(response *http.Response) *con
 		)
 	}
 	cc.unmarshaler.compressionPool = cc.compressionPools.Get(compression)
+	cc.unmarshaler.contentLength = response.ContentLength
 	if cc.info != nil {
 		cc.info.ResponseEncoding = encodingOrIdentity(compression)
 	}
@@ -1142,6 +1146,7 @@ type connectUnaryUnmarshaler struct {
 	alreadyRead     bool
 	readMaxBytes    int
 	stats           *connect.MessageStats
+	contentLength   int64
 }
 
 func (u *connectUnaryUnmarshaler) Unmarshal(message any) *connect.Error {
@@ -1157,11 +1162,13 @@ func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(cont
 	data := bufferpool.Get()
 	defer bufferpool.Put(data)
 	reader := u.reader
+	hint := u.contentLength
 	if u.readMaxBytes > 0 && int64(u.readMaxBytes) < math.MaxInt64 {
 		reader = io.LimitReader(u.reader, int64(u.readMaxBytes)+1)
+		hint = min(hint, int64(u.readMaxBytes)+1)
 	}
-	// ReadFor ignores io.EOF, so any error here is real.
-	bytesRead, err := data.ReadFrom(reader)
+	// ReadFrom ignores io.EOF, so any error here is real.
+	bytesRead, err := bufferpool.ReadFrom(data, reader, hint)
 	if err != nil {
 		err = wrapIfMaxBytesError(err, "read first %d bytes of message", bytesRead)
 		err = wrapIfContextDone(u.ctx, err)

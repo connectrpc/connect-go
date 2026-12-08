@@ -19,8 +19,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -702,4 +704,89 @@ func TestSetTimeout(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestConnectUnaryUnmarshalerContentLength tests that the unary unmarshaler
+// sizes its buffer from Content-Length and survives a wrong one.
+func TestConnectUnaryUnmarshalerContentLength(t *testing.T) {
+	t.Parallel()
+	const size = 20 << 20
+	payload := bytes.Repeat([]byte("x"), size)
+	capture := func(gotLen, gotCap *int) func(context.Context, io.Reader, any) error {
+		return func(_ context.Context, reader io.Reader, _ any) error {
+			buffer, ok := reader.(*bytes.Buffer)
+			if !ok {
+				return fmt.Errorf("got reader %T, want *bytes.Buffer", reader)
+			}
+			*gotLen, *gotCap = buffer.Len(), buffer.Cap()
+			return nil
+		}
+	}
+	testCases := []struct {
+		name          string
+		body          []byte
+		contentLength int64
+		readMaxBytes  int
+		wantCode      connect.Code
+		wantMaxCap    int
+	}{
+		{name: "exact", body: payload, contentLength: size, wantMaxCap: size + size/4},
+		{name: "unknown", body: payload, contentLength: -1, wantMaxCap: 2 * size},
+		{name: "understated", body: payload, contentLength: 10, wantMaxCap: 2 * size},
+		{name: "overstated", body: payload[:5], contentLength: 1 << 50, wantMaxCap: 8 << 20},
+		{name: "understated_over_limit", body: payload[:1000], contentLength: 10, readMaxBytes: 100, wantCode: connect.CodeResourceExhausted},
+		{name: "over_limit", body: payload[:1000], contentLength: 1000, readMaxBytes: 100, wantCode: connect.CodeResourceExhausted},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			unmarshaler := connectUnaryUnmarshaler{
+				ctx:           t.Context(),
+				reader:        bytes.NewReader(testCase.body),
+				readMaxBytes:  testCase.readMaxBytes,
+				contentLength: testCase.contentLength,
+			}
+			var gotLen, gotCap int
+			err := unmarshaler.UnmarshalFunc(nil, capture(&gotLen, &gotCap))
+			if testCase.wantCode != 0 {
+				assert.Equal(t, connect.CodeOf(err), testCase.wantCode)
+				return
+			}
+			assert.Nil(t, err)
+			assert.Equal(t, gotLen, len(testCase.body))
+			assert.True(t, gotCap <= testCase.wantMaxCap, assert.Sprintf("capacity %d", gotCap))
+		})
+	}
+}
+
+// TestConnectUnaryUnmarshalerHintOverLimit tests that a Content-Length over
+// the read limit doesn't grow the buffer past the limit.
+func TestConnectUnaryUnmarshalerHintOverLimit(t *testing.T) {
+	t.Parallel()
+	const readMaxBytes = 1 << 20
+	body := &capacityReader{Reader: bytes.NewReader(make([]byte, 2*readMaxBytes))}
+	unmarshaler := connectUnaryUnmarshaler{
+		ctx:           t.Context(),
+		reader:        body,
+		readMaxBytes:  readMaxBytes,
+		contentLength: 5*readMaxBytes/2 - 2,
+	}
+	err := unmarshaler.UnmarshalFunc(nil, nil)
+	assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
+	maxCapacity := slices.Max(body.capacities)
+	assert.True(t, maxCapacity < 2*readMaxBytes, assert.Sprintf("capacity %d", maxCapacity))
+}
+
+type capacityReader struct {
+	io.Reader
+
+	read       int
+	capacities []int
+}
+
+func (r *capacityReader) Read(data []byte) (int, error) {
+	r.capacities = append(r.capacities, r.read+cap(data))
+	n, err := r.Reader.Read(data)
+	r.read += n
+	return n, err
 }

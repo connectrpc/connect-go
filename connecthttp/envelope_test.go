@@ -163,6 +163,23 @@ func TestEnvelopeReadGrowsAsBytesArrive(t *testing.T) { //nolint:paralleltest //
 	assert.True(t, after.TotalAlloc-before.TotalAlloc < 1<<20)
 }
 
+// TestEnvelopeReadSizedBuffer tests that Read sizes the buffer to the message.
+func TestEnvelopeReadSizedBuffer(t *testing.T) {
+	t.Parallel()
+	const size = 20 << 20
+	payload := make([]byte, envelopePrefixSize+size)
+	binary.BigEndian.PutUint32(payload[1:], size)
+	rdr := envelopeReader{
+		ctx:    t.Context(),
+		reader: bytes.NewReader(payload),
+	}
+	buffer, _, err := rdr.Read()
+	assert.Nil(t, err)
+	defer bufferpool.Put(buffer)
+	assert.Equal(t, buffer.Len(), size)
+	assert.True(t, buffer.Cap() < size+size/4, assert.Sprintf("capacity %d", buffer.Cap()))
+}
+
 // TestEnvelopeReadEndStream tests that Read keeps the end-stream message
 // when the read draining the rest of the stream fails without a code. Over
 // HTTP/1.1, http.Transport closes the connection after a failed request body
