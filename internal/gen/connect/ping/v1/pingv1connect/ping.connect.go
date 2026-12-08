@@ -27,6 +27,7 @@ import (
 	connect "connectrpc.com/connect/v2"
 	v1 "connectrpc.com/connect/v2/internal/gen/connect/ping/v1"
 	context "context"
+	errors "errors"
 	sync "sync"
 )
 
@@ -132,16 +133,20 @@ func (s PingServiceSumClientStream) Send(req *v1.SumRequest) error {
 
 // CloseAndReceive closes the request side of the stream and returns the single response message. It
 // closes the stream before returning.
-func (s PingServiceSumClientStream) CloseAndReceive() (*v1.SumResponse, error) {
-	defer func() { _ = s.stream.Close() }()
+func (s PingServiceSumClientStream) CloseAndReceive() (res *v1.SumResponse, err error) {
+	defer func() {
+		if closeErr := s.stream.Close(); closeErr != nil && !errors.Is(err, closeErr) {
+			res, err = nil, errors.Join(err, closeErr)
+		}
+	}()
 	if err := s.stream.CloseSend(); err != nil {
 		return nil, err
 	}
-	var res v1.SumResponse
-	if err := s.stream.Receive(&res); err != nil {
+	var msg v1.SumResponse
+	if err := s.stream.Receive(&msg); err != nil {
 		return nil, err
 	}
-	return &res, nil
+	return &msg, nil
 }
 
 // PingServiceCountUpClientStream is the client stream for the PingService's CountUp RPC.
