@@ -813,7 +813,7 @@ func TestErrorHeaderPropagation(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, pingServer)
-	connecthttp.Mount(mux, srv)
+	connecthttp.Mount(mux, srv, connecthttp.WithWebSocket(), connecthttp.WithWebSocketAllowedHeaders("X-Test", "X-Test-Is-Wire"))
 	server := memhttptest.NewServer(t, mux)
 
 	assertHeaders := func(t *testing.T, ctx context.Context) {
@@ -935,6 +935,11 @@ func TestErrorHeaderPropagation(t *testing.T) {
 	t.Run("grpc-web", func(t *testing.T) {
 		t.Parallel()
 		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), connecthttp.WithGRPCWeb())))
+		testServices(t, client)
+	})
+	t.Run("websocket", func(t *testing.T) {
+		t.Parallel()
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket())))
 		testServices(t, client)
 	})
 }
@@ -1155,12 +1160,6 @@ func TestMountUnknownMethod(t *testing.T) {
 		}
 		defer stream.Close()
 		err = stream.Receive(&pingv1.PingResponse{})
-		assert.Equal(t, connect.CodeOf(err), connect.CodeUnimplemented)
-	})
-	t.Run("http1/websocket_client", func(t *testing.T) {
-		t.Parallel()
-		client := connect.NewClient(connecthttp.NewTransport(httpClients["http1"], server.URL(), connecthttp.WithWebSocket()))
-		err := client.CallUnary(t.Context(), unknownSpec, &pingv1.PingRequest{}, &pingv1.PingResponse{})
 		assert.Equal(t, connect.CodeOf(err), connect.CodeUnimplemented)
 	})
 	t.Run("registered_method", func(t *testing.T) {
@@ -3704,13 +3703,21 @@ func TestUserAgent(t *testing.T) {
 				mux := http.NewServeMux()
 				srv := connect.NewServer()
 				pingv1connect.RegisterPingServiceHandler(srv, &pluggablePingServer{
-					ping: func(ctx context.Context, req *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+					// Sum, because WebSocket carries only client and bidi streams.
+					sum: func(ctx context.Context, stream pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
+						for {
+							if _, err := stream.Receive(); errors.Is(err, io.EOF) {
+								break
+							} else if err != nil {
+								return nil, err
+							}
+						}
 						info, _ := connect.CallInfoForServerContext(ctx)
 						values := info.RequestHeader().Values("User-Agent")
 						ok := info.RequestHeader().Has("User-Agent")
 						t.Log(values, ok)
 						header.check(t, values, ok)
-						return &pingv1.PingResponse{Number: req.GetNumber()}, nil
+						return &pingv1.SumResponse{}, nil
 					},
 				})
 				connecthttp.Mount(mux, srv, connecthttp.WithWebSocket())
@@ -3727,7 +3734,7 @@ func TestUserAgent(t *testing.T) {
 					ctx, callInfo = connect.NewClientContext(ctx)
 					header.set(callInfo.RequestHeader())
 				}
-				_, err := client.Ping(ctx, &pingv1.PingRequest{Number: 42})
+				_, err := callSum(ctx, client)
 				assert.Nil(t, err)
 			})
 		}
@@ -4442,8 +4449,17 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, handler)
-	connecthttp.Mount(mux, srv)
+	connecthttp.Mount(mux, srv, connecthttp.WithWebSocket())
 	server := memhttptest.NewServer(t, mux)
+	// prefill sets a stale trailer that the response trailer must replace.
+	prefill := func(next connect.ClientFunc) connect.ClientFunc {
+		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+			if info, ok := connect.CallInfoForClientContext(ctx); ok {
+				info.ResponseTrailer().Set("x-success-trailer", "stale")
+			}
+			return next(ctx, spec)
+		}
+	}
 
 	testCallInfoHeaders := func(t *testing.T, client pingv1connect.PingServiceClient) { //nolint:thelper
 		t.Run("unary_ping_success", func(t *testing.T) {
@@ -4636,6 +4652,11 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 	t.Run("grpcweb", func(t *testing.T) {
 		t.Parallel()
 		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), connecthttp.WithGRPCWeb())))
+		testCallInfoHeaders(t, client)
+	})
+	t.Run("websocket", func(t *testing.T) {
+		t.Parallel()
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket()), prefill))
 		testCallInfoHeaders(t, client)
 	})
 }
