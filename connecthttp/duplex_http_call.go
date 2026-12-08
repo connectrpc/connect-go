@@ -299,13 +299,9 @@ func (d *duplexHTTPCall) ResponseStatusCode() (int, error) {
 }
 
 // awaitResponseHeader blocks until the response headers arrive or the call
-// ends. If the request hasn't been sent, it returns errRequestNotSent. If no
-// response arrived, or the response failed validation, it returns io.EOF.
-// Then Receive returns the error that ended the call.
+// ends. If no response arrived, or the response failed validation, it returns
+// io.EOF. Then Receive returns the error that ended the call.
 func (d *duplexHTTPCall) awaitResponseHeader() error {
-	if !d.requestSent.Load() {
-		return errRequestNotSent
-	}
 	if response, err := d.blockUntilResponseReady(); response == nil || err != nil {
 		return io.EOF
 	}

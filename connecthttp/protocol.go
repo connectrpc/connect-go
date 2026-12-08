@@ -160,7 +160,7 @@ type streamingClientConn interface {
 	onRequestSend(fn func(*http.Request))
 	onResponseReceive(fn func(*http.Response))
 	// awaitResponseHeader blocks until the response headers arrive. It
-	// returns an error if the request hasn't been sent or no response arrived.
+	// returns io.EOF if no response arrived.
 	awaitResponseHeader() error
 }
 

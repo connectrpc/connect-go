@@ -91,7 +91,7 @@ func (s *connectUnaryClientStream) CloseSend() error {
 // message. See [connect.ClientStream] for this optional method's contract.
 func (s *connectUnaryClientStream) ReceiveHeaders() error {
 	if err := s.conn.awaitResponseHeader(); err != nil {
-		return err // io.EOF, or errRequestNotSent, which is remote
+		return err
 	}
 	if s.info != nil {
 		fromHTTPHeader(s.info.ResponseHeader(), s.conn.ResponseHeader())
@@ -180,8 +180,11 @@ func (s *connectStreamingClientStream) CloseSend() error {
 // ReceiveHeaders waits for the response headers without reading a response
 // message. See [connect.ClientStream] for this optional method's contract.
 func (s *connectStreamingClientStream) ReceiveHeaders() error {
+	if err := s.startRequest(); err != nil {
+		return io.EOF // Receive reports the error that ended the call.
+	}
 	if err := s.conn.awaitResponseHeader(); err != nil {
-		return err // io.EOF, or errRequestNotSent, which is remote
+		return err
 	}
 	if !s.syncedHeader && s.info != nil {
 		fromHTTPHeader(s.info.ResponseHeader(), s.conn.ResponseHeader())

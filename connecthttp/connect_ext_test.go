@@ -3151,8 +3151,7 @@ func TestClientStreamReceiveHeaders(t *testing.T) {
 				}, opts...)
 				ctx, callInfo := connect.NewClientContext(t.Context())
 				stream, receiver := openStream(t, ctx, transport, cumSumSpec)
-				assertRemote(t, receiver.ReceiveHeaders(), connect.CodeFailedPrecondition, "ReceiveHeaders before the request is sent")
-				assert.Nil(t, stream.SendHeaders())
+				// ReceiveHeaders opens the stream.
 				assert.Nil(t, receiver.ReceiveHeaders())
 				assert.Equal(t, callInfo.ResponseHeader().Get("X-Greeting"), "hello")
 				// ReceiveHeaders is idempotent.
@@ -3240,7 +3239,6 @@ func TestClientStreamReceiveHeaders(t *testing.T) {
 				StreamType: connect.StreamTypeUnary,
 				Procedure:  pingv1connect.PingServicePingProcedure,
 			})
-			assertRemote(t, receiver.ReceiveHeaders(), connect.CodeFailedPrecondition, "ReceiveHeaders before the request is sent")
 			assert.Nil(t, stream.Send(&pingv1.PingRequest{Number: 7}))
 			assert.Nil(t, stream.CloseSend())
 			assert.Nil(t, receiver.ReceiveHeaders())

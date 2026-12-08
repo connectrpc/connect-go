@@ -374,16 +374,7 @@ func TestClientStreamReceiveHeaders(t *testing.T) {
 	if !ok {
 		t.Fatalf("%T does not implement ReceiveHeaders", stream)
 	}
-	// Before the request is sent, ReceiveHeaders returns a remote
-	// FailedPrecondition error.
-	err = receiver.ReceiveHeaders()
-	connectErr, ok := errors.AsType[*connect.Error](err)
-	if !ok || connectErr.Code() != connect.CodeFailedPrecondition || !connectErr.IsRemote() {
-		t.Fatalf("ReceiveHeaders before SendHeaders = %v, want a remote FailedPrecondition error", err)
-	}
-	if err := stream.SendHeaders(); err != nil {
-		t.Fatalf("SendHeaders: %v", err)
-	}
+	// The first ReceiveHeaders opens the stream.
 	for range 2 { // ReceiveHeaders is idempotent.
 		if err := receiver.ReceiveHeaders(); err != nil {
 			t.Fatalf("ReceiveHeaders: %v", err)

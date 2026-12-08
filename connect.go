@@ -449,12 +449,9 @@ type Spec struct {
 //
 // ReceiveHeaders blocks until the response headers arrive, without waiting for
 // a response message. It then makes the headers available on
-// [CallInfo.ResponseHeader]. It is idempotent. It is a receive-side operation,
-// so do not call it concurrently with Receive.
-//
-// ReceiveHeaders doesn't send the request. If the request hasn't been sent,
-// ReceiveHeaders returns a FailedPrecondition error. This error reports
-// misuse of the stream, not the outcome of the RPC.
+// [CallInfo.ResponseHeader]. Like Receive, ReceiveHeaders opens the stream if
+// it isn't open yet. It is idempotent. It is a receive-side operation, so do
+// not call it concurrently with Receive.
 //
 // If the RPC ends before the response headers arrive, ReceiveHeaders returns
 // io.EOF. Check for it with errors.Is. Then call Receive to get the outcome of

@@ -24,13 +24,6 @@ import (
 	"connectrpc.com/connect/v2"
 )
 
-// errRequestNotSent is returned when a client stream waits for response headers
-// before its request has been sent.
-var errRequestNotSent = connect.NewError(
-	connect.CodeFailedPrecondition,
-	"connectinprocess: cannot receive headers before the request is sent",
-).WithRemote()
-
 // streamPair wires the client and server halves of an in-process RPC
 // together. The server runs on its own goroutine, started by the client's
 // first SendHeaders, Send, or Receive.
@@ -260,11 +253,9 @@ func (s *clientStream) CloseSend() error {
 // waiting for a response message. See [connect.ClientStream] for this optional
 // method's contract.
 func (s *clientStream) ReceiveHeaders() error {
+	s.dispatch()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.started {
-		return errRequestNotSent
-	}
 	for !s.headerSent {
 		if s.ctx.Err() != nil {
 			return io.EOF // Receive reports the cancellation.
