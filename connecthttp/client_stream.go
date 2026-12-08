@@ -18,6 +18,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"sync"
 
 	"connectrpc.com/connect/v2"
 )
@@ -128,22 +129,21 @@ type connectStreamingClientStream struct {
 	protoClient protocolClient
 	streamType  connect.StreamType
 
-	headerFlushed bool
-	syncedHeader  bool
-	rxErr         error // returned by Receive once the stream has ended
+	headerOnce     sync.Once
+	syncedHeader   bool
+	receiveStarted bool
+	rxErr          error // returned by Receive once the stream has ended
 }
 
 // flushHeader merges request metadata, then writes protocol headers.
 func (s *connectStreamingClientStream) flushHeader() {
-	if s.headerFlushed {
-		return
-	}
-	s.headerFlushed = true
-	header := s.conn.RequestHeader()
-	if s.info != nil {
-		toHTTPHeader(header, s.info.RequestHeader())
-	}
-	s.protoClient.WriteRequestHeader(s.streamType, header)
+	s.headerOnce.Do(func() {
+		header := s.conn.RequestHeader()
+		if s.info != nil {
+			toHTTPHeader(header, s.info.RequestHeader())
+		}
+		s.protoClient.WriteRequestHeader(s.streamType, header)
+	})
 }
 
 // SendHeaders opens the stream without sending a message.
@@ -177,7 +177,10 @@ func (s *connectStreamingClientStream) Receive(dst any) error {
 		}
 		return err
 	}
-	err := toRemoteError(s.conn.Receive(dst))
+	err := s.startRequest()
+	if err == nil {
+		err = toRemoteError(s.conn.Receive(dst))
+	}
 	if !s.syncedHeader && s.info != nil {
 		fromHTTPHeader(s.info.ResponseHeader(), s.conn.ResponseHeader())
 		s.syncedHeader = true
@@ -191,6 +194,15 @@ func (s *connectStreamingClientStream) Receive(dst any) error {
 		s.rxErr = err
 	}
 	return err
+}
+
+// startRequest starts the request on the first Receive if no Send has.
+func (s *connectStreamingClientStream) startRequest() error {
+	if s.receiveStarted {
+		return nil
+	}
+	s.receiveStarted = true
+	return s.SendHeaders()
 }
 
 func (s *connectStreamingClientStream) Close() error {

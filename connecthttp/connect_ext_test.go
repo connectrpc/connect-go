@@ -3025,6 +3025,57 @@ func TestBidiStreamServerSendsFirstMessage(t *testing.T) {
 	})
 }
 
+// TestBidiStreamReceiveFirst verifies that a bidi Receive before any Send
+// starts the request, so a server that sends first is heard.
+func TestBidiStreamReceiveFirst(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, opts ...connecthttp.Option) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			pingServer := &pluggablePingServer{
+				cumSum: func(_ context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+					return stream.Send(&pingv1.CumSumResponse{Sum: 1})
+				},
+			}
+			mux := http.NewServeMux()
+			srv := connect.NewServer()
+			pingv1connect.RegisterPingServiceHandler(srv, pingServer)
+			connecthttp.Mount(mux, srv)
+			server := memhttptest.NewServer(t, mux)
+			client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(),
+				server.URL(),
+				opts...)),
+			)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			stream, err := client.CumSum(ctx)
+			assert.Nil(t, err)
+			defer stream.Close()
+			response, err := stream.Receive()
+			assert.Nil(t, err)
+			assert.Equal(t, response.GetSum(), 1)
+			_, err = stream.Receive()
+			assert.ErrorIs(t, err, io.EOF)
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		opts []connecthttp.Option
+	}{
+		{name: "connect"},
+		{name: "connect_gzip", opts: []connecthttp.Option{connecthttp.WithSendGzip()}},
+		{name: "grpc", opts: []connecthttp.Option{connecthttp.WithGRPC()}},
+		{name: "grpc_gzip", opts: []connecthttp.Option{connecthttp.WithGRPC(), connecthttp.WithSendGzip()}},
+		{name: "grpcweb", opts: []connecthttp.Option{connecthttp.WithGRPCWeb()}},
+		{name: "grpcweb_gzip", opts: []connecthttp.Option{connecthttp.WithGRPCWeb(), connecthttp.WithSendGzip()}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			run(t, tt.opts...)
+		})
+	}
+}
+
 func TestStreamForServer(t *testing.T) {
 	t.Parallel()
 	newPingClient := func(t *testing.T, pingServer pingv1connect.PingServiceHandler) pingv1connect.PingServiceClient {
