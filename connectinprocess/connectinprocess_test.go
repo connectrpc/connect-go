@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectinprocess"
@@ -140,8 +141,36 @@ func TestStreamContextCancelAborts(t *testing.T) {
 		t.Fatalf("CumSum: %v", err)
 	}
 	cancel()
-	if _, err := stream.Receive(); !errors.Is(err, context.Canceled) {
-		t.Errorf("Receive after cancel = %v, want context.Canceled", err)
+	_, err = stream.Receive()
+	assertContextError(t, err, context.Canceled, connect.CodeCanceled, "Receive after cancel")
+}
+
+func TestStreamDeadlineAborts(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		handler := connect.NewServer()
+		pingv1connect.RegisterPingServiceHandler(handler, pingServer{})
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connectinprocess.New(handler)))
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		stream, err := client.CumSum(ctx)
+		if err != nil {
+			t.Fatalf("CumSum: %v", err)
+		}
+		// The server waits for a request, so Receive waits for the deadline.
+		_, err = stream.Receive()
+		assertContextError(t, err, context.DeadlineExceeded, connect.CodeDeadlineExceeded, "Receive after deadline")
+	})
+}
+
+// assertContextError checks that err reports the end of the stream context,
+// with code, as a remote error that wraps cause.
+func assertContextError(t *testing.T, err, cause error, code connect.Code, operation string) {
+	t.Helper()
+	connectErr, ok := errors.AsType[*connect.Error](err)
+	if !ok || !errors.Is(err, cause) || connectErr.Code() != code || !connectErr.IsRemote() {
+		t.Errorf("%s = %v, want a remote %v error that wraps %v", operation, err, code, cause)
 	}
 }
 
@@ -258,9 +287,8 @@ func TestStreamCloseReportsCanceled(t *testing.T) {
 		if err := stream.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if _, err := stream.Receive(); !errors.Is(err, context.Canceled) {
-			t.Fatalf("Receive after Close = %v, want context.Canceled", err)
-		}
+		_, err = stream.Receive()
+		assertContextError(t, err, context.Canceled, connect.CodeCanceled, "Receive after Close")
 	}
 }
 

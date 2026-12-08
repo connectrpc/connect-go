@@ -118,29 +118,56 @@ func wrapIfUncoded(err error) error {
 	return connect.NewError(connect.CodeUnknown, maybeCodedErr.Error()).WithCause(maybeCodedErr)
 }
 
+// toRemoteError converts an error from the client side of an RPC into the
+// error the caller sees, as wrapIfUncoded does, and marks it remote: it's the
+// outcome of a remote call, whether the server sent it or the transport
+// produced it, so a server transport won't forward it as a handler's own
+// verdict. The clean end of a stream, which matches io.EOF, isn't an RPC
+// error, so it isn't marked.
+func toRemoteError(err error) error {
+	err = wrapIfUncoded(err)
+	if err == nil || errors.Is(err, io.EOF) {
+		return err
+	}
+	connectErr, ok := asError(err)
+	if !ok || connectErr.IsRemote() {
+		return err
+	}
+	return connectErr.WithRemote()
+}
+
 // scrubHandlerError converts a handler's returned error into the wire
 // verdict: only a locally authored *connect.Error keeps its code, message,
 // and details. Remote errors become [connect.CodeInternal] and other errors
 // [connect.CodeUnknown] (context errors keep their codes), all with no
 // message. The original error stays attached as a local-only cause.
-func scrubHandlerError(err error) error {
+func scrubHandlerError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
 	if cerr, ok := asError(err); ok {
-		if cerr.IsRemote() {
-			return connect.NewError(connect.CodeInternal, "").WithCause(err)
+		if !cerr.IsRemote() {
+			return err
 		}
-		return err
+		code := connect.CodeInternal
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			code = contextCode(ctxErr)
+		}
+		return connect.NewError(code, "").WithCause(err)
 	}
-	code := connect.CodeUnknown
+	return connect.NewError(contextCode(err), "").WithCause(err)
+}
+
+// contextCode returns the code for a context error, or [connect.CodeUnknown]
+// for any other error.
+func contextCode(err error) connect.Code {
 	switch {
 	case errors.Is(err, context.Canceled):
-		code = connect.CodeCanceled
+		return connect.CodeCanceled
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
-		code = connect.CodeDeadlineExceeded
+		return connect.CodeDeadlineExceeded
 	}
-	return connect.NewError(code, "").WithCause(err)
+	return connect.CodeUnknown
 }
 
 // wrapIfContextError applies connect.CodeCanceled or connect.CodeDeadlineExceeded to Go's
