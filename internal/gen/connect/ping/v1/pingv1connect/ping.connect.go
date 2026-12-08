@@ -131,8 +131,9 @@ func (s PingServiceSumClientStream) Send(req *v1.SumRequest) error {
 }
 
 // CloseAndReceive closes the request side of the stream and returns the single response message. It
-// reads the stream to completion to release its resources.
+// closes the stream before returning.
 func (s PingServiceSumClientStream) CloseAndReceive() (*v1.SumResponse, error) {
+	defer func() { _ = s.stream.Close() }()
 	if err := s.stream.CloseSend(); err != nil {
 		return nil, err
 	}

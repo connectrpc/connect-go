@@ -421,8 +421,9 @@ func generatePerRPCClientStreams(g *protogen.GeneratedFile, service *protogen.Se
 			g.P()
 		}
 		if card == connect.StreamTypeClient {
-			wrapComments(g, "CloseAndReceive closes the request side of the stream and returns the single response message. It reads the stream to completion to release its resources.")
+			wrapComments(g, "CloseAndReceive closes the request side of the stream and returns the single response message. It closes the stream before returning.")
 			g.P("func (s ", typeName, ") CloseAndReceive() (*", out, ", error) {")
+			g.P("defer func() { _ = s.stream.Close() }()")
 			g.P("if err := s.stream.CloseSend(); err != nil {")
 			g.P("return nil, err")
 			g.P("}")

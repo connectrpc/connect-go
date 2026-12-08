@@ -390,6 +390,39 @@ func TestEmptyUnaryInterceptorFunc(t *testing.T) {
 	assert.Nil(t, countUpStream.Close())
 }
 
+func TestCloseAndReceiveClosesStream(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	srv := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(srv, pingServer{})
+	connecthttp.Mount(mux, srv)
+	server := memhttptest.NewServer(t, mux)
+	var closes atomic.Int32
+	countCloses := func(next connect.ClientFunc) connect.ClientFunc {
+		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+			stream, err := next(ctx, spec)
+			if err != nil {
+				return nil, err
+			}
+			return &clientStreamInspector{ClientStream: stream, inspect: func() error {
+				closes.Add(1)
+				return nil
+			}}, nil
+		}
+	}
+	client := pingv1connect.NewPingServiceClient(connect.NewClient(
+		connecthttp.NewTransport(server.Client(), server.URL()),
+		countCloses,
+	))
+	stream, err := client.Sum(t.Context())
+	assert.Nil(t, err)
+	assert.Nil(t, stream.Send(&pingv1.SumRequest{Number: 1}))
+	resp, err := stream.CloseAndReceive()
+	assert.Nil(t, err)
+	assert.Equal(t, resp.GetSum(), 1)
+	assert.Equal(t, closes.Load(), 1)
+}
+
 func TestReusedCallInfoResetsTransportFields(t *testing.T) {
 	t.Parallel()
 	mux := http.NewServeMux()
