@@ -63,9 +63,9 @@ const errorMessage = "oh no"
 // client doesn't set a header, and the server sets headers and trailers on the
 // response.
 const (
-	clientHeader                = "Connect-Client-Header"
-	handlerHeader               = "Connect-Handler-Header"
-	handlerTrailer              = "Connect-Handler-Trailer"
+	clientHeader                = "X-Client-Header"
+	handlerHeader               = "X-Handler-Header"
+	handlerTrailer              = "X-Handler-Trailer"
 	clientMiddlewareErrorHeader = "Connect-Trigger-HTTP-Error"
 )
 
@@ -572,6 +572,26 @@ func TestServer(t *testing.T) {
 			testCumSum(t, client, bidi)
 			testErrors(t, client)
 		}
+		if !bidi {
+			// WebSocket needs HTTP/1.1, where it also carries bidi streams.
+			t.Run("websocket", func(t *testing.T) {
+				t.Parallel()
+				for name, opts := range map[string][]connecthttp.Option{
+					"proto": {connecthttp.WithWebSocket()},
+					"json":  {connecthttp.WithWebSocket(), connecthttp.WithSendCodec(connect.CodecNameJSON)},
+				} {
+					t.Run(name, func(t *testing.T) {
+						t.Parallel()
+						client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(client, url, opts...)))
+						testPing(t, client)
+						testSum(t, client)
+						testCountUp(t, client)
+						testCumSum(t, client, true)
+						testErrors(t, client)
+					})
+				}
+			})
+		}
 		t.Run("connect", func(t *testing.T) {
 			t.Parallel()
 			t.Run("proto", func(t *testing.T) {
@@ -646,7 +666,7 @@ func TestServer(t *testing.T) {
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, pingServer{checkMetadata: true})
 	innerMux := http.NewServeMux()
-	connecthttp.Mount(innerMux, srv)
+	connecthttp.Mount(innerMux, srv, connecthttp.WithWebSocket(), connecthttp.WithWebSocketAllowedHeaders(clientHeader))
 	errorWriter := connecthttp.NewErrorWriter()
 	httpMiddlewareErr := connect.NewError(connect.CodeResourceExhausted, "error from HTTP middleware")
 
@@ -793,7 +813,7 @@ func TestErrorHeaderPropagation(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, pingServer)
-	connecthttp.Mount(mux, srv)
+	connecthttp.Mount(mux, srv, connecthttp.WithWebSocket(), connecthttp.WithWebSocketAllowedHeaders("X-Test", "X-Test-Is-Wire"))
 	server := memhttptest.NewServer(t, mux)
 
 	assertHeaders := func(t *testing.T, ctx context.Context) {
@@ -917,6 +937,11 @@ func TestErrorHeaderPropagation(t *testing.T) {
 		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), connecthttp.WithGRPCWeb())))
 		testServices(t, client)
 	})
+	t.Run("websocket", func(t *testing.T) {
+		t.Parallel()
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket())))
+		testServices(t, client)
+	})
 }
 
 // TestCallInfoDetails verifies transports populate CallInfo's codec,
@@ -944,6 +969,7 @@ func TestCallInfoDetails(t *testing.T) {
 			return &pingv1.PingResponse{Number: req.GetNumber(), Text: req.GetText()}, nil
 		},
 		cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+			info, _ := connect.CallInfoForServerContext(ctx)
 			var sum int64
 			for {
 				req, err := stream.Receive()
@@ -953,9 +979,15 @@ func TestCallInfoDetails(t *testing.T) {
 				if err != nil {
 					return err
 				}
+				if info.ReceiveStats.Size == 0 {
+					return connect.NewError(connect.CodeInternal, "ReceiveStats.Size not set")
+				}
 				sum += req.GetNumber()
 				if err := stream.Send(&pingv1.CumSumResponse{Sum: sum}); err != nil {
 					return err
+				}
+				if info.SendStats.Size == 0 {
+					return connect.NewError(connect.CodeInternal, "SendStats.Size not set")
 				}
 			}
 		},
@@ -963,7 +995,7 @@ func TestCallInfoDetails(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, pingServer)
-	connecthttp.Mount(mux, srv)
+	connecthttp.Mount(mux, srv, connecthttp.WithWebSocket())
 	server := memhttptest.NewServer(t, mux)
 
 	assertUnary := func(t *testing.T, wantCodec, wantRequestEncoding string, options ...connecthttp.Option) {
@@ -1024,6 +1056,30 @@ func TestCallInfoDetails(t *testing.T) {
 		assert.Equal(t, info.SendStats.CompressedSize, 0)
 		assert.True(t, info.ReceiveStats.Size > 0)
 		assert.True(t, info.ReceiveStats.CompressedSize > 0)
+	})
+	t.Run("websocket_streaming", func(t *testing.T) {
+		t.Parallel()
+		httpClient := &http.Client{Transport: server.TransportHTTP1()}
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(httpClient, server.URL(), connecthttp.WithWebSocket())))
+		ctx, info := connect.NewClientContext(t.Context())
+		stream, err := client.CumSum(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		if err := stream.Send(&pingv1.CumSumRequest{Number: 42}); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		if _, err := stream.Receive(); err != nil {
+			t.Fatalf("Receive: %v", err)
+		}
+		assert.Equal(t, info.Codec, connect.CodecNameProto)
+		assert.Equal(t, info.RequestEncoding, connect.CompressionNameIdentity)
+		assert.Equal(t, info.ResponseEncoding, connect.CompressionNameIdentity)
+		assert.True(t, info.SendStats.Size > 0)
+		assert.Equal(t, info.SendStats.CompressedSize, 0)
+		assert.True(t, info.ReceiveStats.Size > 0)
+		assert.Equal(t, info.ReceiveStats.CompressedSize, 0)
 	})
 }
 
@@ -1354,7 +1410,7 @@ func TestHandlerErrorScrub(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, pingServer)
-	connecthttp.Mount(mux, srv)
+	connecthttp.Mount(mux, srv, connecthttp.WithWebSocket(), connecthttp.WithWebSocketAllowedHeaders("X-Error-Case"))
 	server := memhttptest.NewServer(t, mux)
 
 	assertScrubbed := func(t *testing.T, err error, wantCode connect.Code) {
@@ -1409,6 +1465,12 @@ func TestHandlerErrorScrub(t *testing.T) {
 	t.Run("grpc-web", func(t *testing.T) {
 		t.Parallel()
 		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), connecthttp.WithGRPCWeb())))
+		testCases(t, client)
+	})
+	t.Run("websocket", func(t *testing.T) {
+		t.Parallel()
+		httpClient := &http.Client{Transport: server.TransportHTTP1()}
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(httpClient, server.URL(), connecthttp.WithWebSocket())))
 		testCases(t, client)
 	})
 }
@@ -1552,19 +1614,29 @@ func TestContextError(t *testing.T) {
 	t.Parallel()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
 	server := memhttptest.NewServer(t, handler)
-	client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(),
-		server.URL())),
-	)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	stream, err := client.CumSum(ctx)
-	if err != nil {
-		t.Fatal(err)
+	clients := map[string]connect.Transport{
+		"connect":   connecthttp.NewTransport(server.Client(), server.URL()),
+		"websocket": connecthttp.NewTransport(&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket()),
 	}
-	err = stream.Send(&pingv1.CumSumRequest{})
-	// Errors from the client side of an RPC are remote, even when the client
-	// produced them.
-	assertRemote(t, err, connect.CodeCanceled, "Send after cancel")
+	for name, transport := range clients {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := pingv1connect.NewPingServiceClient(connect.NewClient(transport))
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			stream, err := client.CumSum(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = stream.Send(&pingv1.CumSumRequest{})
+			// Errors from the client side of an RPC are remote, even when the client
+			// produced them.
+			assertRemote(t, err, connect.CodeCanceled, "Send after cancel")
+			assert.Nil(t, stream.CloseSend())
+			_, err = stream.Receive()
+			assertRemote(t, err, connect.CodeCanceled, "Receive after cancel")
+		})
+	}
 }
 
 // assertRemote checks that err is a remote *connect.Error with code.
@@ -3650,7 +3722,7 @@ func TestUnflushableResponseWriter(t *testing.T) {
 	innerMux := http.NewServeMux()
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, pingServer{})
-	connecthttp.Mount(innerMux, srv)
+	connecthttp.Mount(innerMux, srv, connecthttp.WithWebSocket())
 	mux := http.NewServeMux()
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		innerMux.ServeHTTP(&unflushableWriter{w}, r)
@@ -3683,6 +3755,18 @@ func TestUnflushableResponseWriter(t *testing.T) {
 			}
 		})
 	}
+	t.Run("websocket", func(t *testing.T) {
+		t.Parallel()
+		httpClient := &http.Client{Transport: server.TransportHTTP1()}
+		pingclient := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(httpClient, server.URL(), connecthttp.WithWebSocket())))
+		stream, err := pingclient.CumSum(t.Context())
+		assert.Nil(t, err)
+		defer stream.Close()
+		_ = stream.Send(&pingv1.CumSumRequest{Number: 1})
+		_, err = stream.Receive()
+		assert.Equal(t, connect.CodeOf(err), connect.CodeInternal, assert.Sprintf("got %v", err))
+		assert.True(t, strings.HasSuffix(err.Error(), "unflushableWriter does not implement http.Hijacker"), assert.Sprintf("got %v", err))
+	})
 }
 
 func TestGRPCErrorMetadataIsTrailersOnly(t *testing.T) {
@@ -3790,10 +3874,13 @@ func TestUserAgent(t *testing.T) {
 	protocols := []struct {
 		name string
 		opts []connecthttp.Option
+		// http1 uses an HTTP/1.1 client, which WebSocket needs.
+		http1 bool
 	}{
-		{"connect", nil},
-		{"grpc", []connecthttp.Option{connecthttp.WithGRPC()}},
-		{"grpcweb", []connecthttp.Option{connecthttp.WithGRPCWeb()}},
+		{"connect", nil, false},
+		{"grpc", []connecthttp.Option{connecthttp.WithGRPC()}, false},
+		{"grpcweb", []connecthttp.Option{connecthttp.WithGRPCWeb()}, false},
+		{"websocket", []connecthttp.Option{connecthttp.WithWebSocket()}, true},
 	}
 	headers := []struct {
 		name string
@@ -3850,26 +3937,38 @@ func TestUserAgent(t *testing.T) {
 				mux := http.NewServeMux()
 				srv := connect.NewServer()
 				pingv1connect.RegisterPingServiceHandler(srv, &pluggablePingServer{
-					ping: func(ctx context.Context, req *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+					// Sum, because WebSocket carries only client and bidi streams.
+					sum: func(ctx context.Context, stream pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
+						for {
+							if _, err := stream.Receive(); errors.Is(err, io.EOF) {
+								break
+							} else if err != nil {
+								return nil, err
+							}
+						}
 						info, _ := connect.CallInfoForServerContext(ctx)
 						values := info.RequestHeader().Values("User-Agent")
 						ok := info.RequestHeader().Has("User-Agent")
 						t.Log(values, ok)
 						header.check(t, values, ok)
-						return &pingv1.PingResponse{Number: req.GetNumber()}, nil
+						return &pingv1.SumResponse{}, nil
 					},
 				})
-				connecthttp.Mount(mux, srv)
+				connecthttp.Mount(mux, srv, connecthttp.WithWebSocket())
 
 				server := memhttptest.NewServer(t, mux)
-				client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), protocol.opts...)))
+				httpClient := server.Client()
+				if protocol.http1 {
+					httpClient = &http.Client{Transport: server.TransportHTTP1()}
+				}
+				client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(httpClient, server.URL(), protocol.opts...)))
 				ctx := t.Context()
 				if header.set != nil {
 					var callInfo *connect.CallInfo
 					ctx, callInfo = connect.NewClientContext(ctx)
 					header.set(callInfo.RequestHeader())
 				}
-				_, err := client.Ping(ctx, &pingv1.PingRequest{Number: 42})
+				_, err := callSum(ctx, client)
 				assert.Nil(t, err)
 			})
 		}
@@ -4584,8 +4683,17 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := connect.NewServer()
 	pingv1connect.RegisterPingServiceHandler(srv, handler)
-	connecthttp.Mount(mux, srv)
+	connecthttp.Mount(mux, srv, connecthttp.WithWebSocket())
 	server := memhttptest.NewServer(t, mux)
+	// prefill sets a stale trailer that the response trailer must replace.
+	prefill := func(next connect.ClientFunc) connect.ClientFunc {
+		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+			if info, ok := connect.CallInfoForClientContext(ctx); ok {
+				info.ResponseTrailer().Set("x-success-trailer", "stale")
+			}
+			return next(ctx, spec)
+		}
+	}
 
 	testCallInfoHeaders := func(t *testing.T, client pingv1connect.PingServiceClient) { //nolint:thelper
 		t.Run("unary_ping_success", func(t *testing.T) {
@@ -4778,6 +4886,11 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 	t.Run("grpcweb", func(t *testing.T) {
 		t.Parallel()
 		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), connecthttp.WithGRPCWeb())))
+		testCallInfoHeaders(t, client)
+	})
+	t.Run("websocket", func(t *testing.T) {
+		t.Parallel()
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket()), prefill))
 		testCallInfoHeaders(t, client)
 	})
 }
@@ -5641,15 +5754,22 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 			}
 		},
 	}
-	newClient := func(t *testing.T, serverOpts []connecthttp.Option, clientOpts []connecthttp.Option) pingv1connect.PingServiceClient {
+	newProtocolClient := func(t *testing.T, protocol string, serverOpts []connecthttp.Option, clientOpts []connecthttp.Option) pingv1connect.PingServiceClient {
 		t.Helper()
 		mux := http.NewServeMux()
 		srv := connect.NewServer()
 		pingv1connect.RegisterPingServiceHandler(srv, pingServer)
+		if protocol == "websocket" {
+			serverOpts = append(slices.Clone(serverOpts), connecthttp.WithWebSocket())
+		}
 		connecthttp.Mount(mux, srv, serverOpts...)
 		server := memhttptest.NewServer(t, mux)
+		httpClient := server.Client()
+		if protocol == "websocket" {
+			httpClient = &http.Client{Transport: server.TransportHTTP1()}
+		}
 		return pingv1connect.NewPingServiceClient(
-			connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), clientOpts...)),
+			connect.NewClient(connecthttp.NewTransport(httpClient, server.URL(), clientOpts...)),
 		)
 	}
 	// assertServerError checks that err has the given code and doesn't report
@@ -5677,7 +5797,11 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 	}
 	run := func(t *testing.T, protocol string, protocolOpts ...connecthttp.Option) {
 		t.Helper()
-		isGRPC := protocol != "connect"
+		isGRPC := protocol == "grpc" || protocol == "grpcweb"
+		newClient := func(t *testing.T, serverOpts []connecthttp.Option, clientOpts []connecthttp.Option) pingv1connect.PingServiceClient {
+			t.Helper()
+			return newProtocolClient(t, protocol, serverOpts, clientOpts)
+		}
 		t.Run("client_unmarshal", func(t *testing.T) {
 			t.Parallel()
 			client := newClient(t, nil, append(slices.Clone(protocolOpts),
@@ -5852,5 +5976,9 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 	t.Run("grpcweb", func(t *testing.T) {
 		t.Parallel()
 		run(t, "grpcweb", connecthttp.WithGRPCWeb())
+	})
+	t.Run("websocket", func(t *testing.T) {
+		t.Parallel()
+		run(t, "websocket", connecthttp.WithWebSocket())
 	})
 }
