@@ -249,20 +249,16 @@ func (h *connectHandler) NewConn(
 
 	var sendStats, receiveStats *connect.MessageStats
 	if info != nil {
+		info.PeerAddr = request.RemoteAddr
+		info.Protocol = connect.ProtocolNameConnect
 		info.Codec = codecName
 		info.RequestEncoding = requestCompression
 		info.ResponseEncoding = responseCompression
 		sendStats, receiveStats = &info.SendStats, &info.ReceiveStats
 	}
 	var conn handlerConnCloser
-	peer := peer{
-		Addr:     request.RemoteAddr,
-		Protocol: connect.ProtocolNameConnect,
-	}
 	if h.spec.StreamType == connect.StreamTypeUnary {
 		conn = &connectUnaryHandlerConn{
-			spec:           h.spec,
-			peer:           peer,
 			request:        request,
 			responseWriter: responseWriter,
 			marshaler: connectUnaryMarshaler{
@@ -288,8 +284,6 @@ func (h *connectHandler) NewConn(
 		}
 	} else {
 		conn = &connectStreamingHandlerConn{
-			spec:           h.spec,
-			peer:           peer,
 			request:        request,
 			responseWriter: responseWriter,
 			marshaler: connectStreamingMarshaler{
@@ -704,21 +698,11 @@ func (cc *connectStreamingClientConn) validateResponse(response *http.Response) 
 }
 
 type connectUnaryHandlerConn struct {
-	spec            connect.Spec
-	peer            peer
 	request         *http.Request
 	responseWriter  http.ResponseWriter
 	marshaler       connectUnaryMarshaler
 	unmarshaler     connectUnaryUnmarshaler
 	responseTrailer http.Header
-}
-
-func (hc *connectUnaryHandlerConn) Spec() connect.Spec {
-	return hc.spec
-}
-
-func (hc *connectUnaryHandlerConn) Peer() peer {
-	return hc.peer
 }
 
 func (hc *connectUnaryHandlerConn) Receive(msg any) error {
@@ -786,10 +770,6 @@ func (hc *connectUnaryHandlerConn) Close(err error) error {
 	return hc.request.Body.Close()
 }
 
-func (hc *connectUnaryHandlerConn) getHTTPMethod() string {
-	return hc.request.Method
-}
-
 func (hc *connectUnaryHandlerConn) mergeResponseHeader() {
 	header := hc.responseWriter.Header()
 	if hc.request.Method == http.MethodGet {
@@ -804,21 +784,11 @@ func (hc *connectUnaryHandlerConn) mergeResponseHeader() {
 }
 
 type connectStreamingHandlerConn struct {
-	spec            connect.Spec
-	peer            peer
 	request         *http.Request
 	responseWriter  http.ResponseWriter
 	marshaler       connectStreamingMarshaler
 	unmarshaler     connectStreamingUnmarshaler
 	responseTrailer http.Header
-}
-
-func (hc *connectStreamingHandlerConn) Spec() connect.Spec {
-	return hc.spec
-}
-
-func (hc *connectStreamingHandlerConn) Peer() peer {
-	return hc.peer
 }
 
 func (hc *connectStreamingHandlerConn) Receive(msg any) error {

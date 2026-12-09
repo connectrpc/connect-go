@@ -189,17 +189,14 @@ func (g *grpcHandler) NewConn(
 	}
 	var sendStats, receiveStats *connect.MessageStats
 	if info != nil {
+		info.PeerAddr = request.RemoteAddr
+		info.Protocol = protocolName
 		info.Codec = codecName
 		info.RequestEncoding = requestCompression
 		info.ResponseEncoding = responseCompression
 		sendStats, receiveStats = &info.SendStats, &info.ReceiveStats
 	}
 	conn := wrapHandlerConnWithCodedErrors(ctx, &grpcHandlerConn{
-		spec: g.spec,
-		peer: peer{
-			Addr:     request.RemoteAddr,
-			Protocol: protocolName,
-		},
 		web:      g.web,
 		protobuf: g.Codecs.Protobuf(), // for errors
 		marshaler: grpcMarshaler{
@@ -486,8 +483,6 @@ func (cc *grpcClientConn) readTrailers() http.Header {
 }
 
 type grpcHandlerConn struct {
-	spec            connect.Spec
-	peer            peer
 	web             bool
 	protobuf        connect.Codec // for errors
 	marshaler       grpcMarshaler
@@ -497,14 +492,6 @@ type grpcHandlerConn struct {
 	wroteToBody     bool
 	request         *http.Request
 	unmarshaler     grpcUnmarshaler
-}
-
-func (hc *grpcHandlerConn) Spec() connect.Spec {
-	return hc.spec
-}
-
-func (hc *grpcHandlerConn) Peer() peer {
-	return hc.peer
 }
 
 func (hc *grpcHandlerConn) Receive(msg any) error {

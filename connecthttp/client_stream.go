@@ -197,15 +197,15 @@ func (s *connectStreamingClientStream) Receive(dst any) error {
 	if s.rxErr != nil {
 		return s.rxErr
 	}
-	if s.streamType == connect.StreamTypeClient {
+	err := s.startRequest()
+	if err == nil && s.streamType == connect.StreamTypeClient {
 		s.rxErr = io.EOF
-		err := receiveUnaryResponse(s.conn, dst, s.info)
+		err = receiveUnaryResponse(s.conn, dst, s.info)
 		if err != nil {
 			s.rxErr = err
 		}
 		return err
 	}
-	err := s.startRequest()
 	if err == nil {
 		err = toRemoteError(s.conn.Receive(dst))
 	}

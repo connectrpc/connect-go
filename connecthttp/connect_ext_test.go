@@ -3262,6 +3262,54 @@ func TestClientStreamReceiveHeaders(t *testing.T) {
 	})
 }
 
+// TestClientStreamReceiveFirst verifies that a client-streaming Receive before
+// any Send or CloseSend starts the request, so a server that fails the RPC
+// before reading any request message is heard.
+func TestClientStreamReceiveFirst(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, opts ...connecthttp.Option) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			pingServer := &pluggablePingServer{
+				sum: func(context.Context, pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
+					return nil, connect.NewError(connect.CodeUnauthenticated, "no token")
+				},
+			}
+			mux := http.NewServeMux()
+			srv := connect.NewServer()
+			pingv1connect.RegisterPingServiceHandler(srv, pingServer)
+			connecthttp.Mount(mux, srv)
+			server := memhttptest.NewServer(t, mux)
+			client := connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL(), opts...))
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			// The generated wrapper closes the send side before it receives, so
+			// use the raw stream.
+			stream, err := client.CallClientStream(ctx, connect.Spec{
+				StreamType: connect.StreamTypeClient,
+				Procedure:  pingv1connect.PingServiceSumProcedure,
+			})
+			assert.Nil(t, err)
+			defer stream.Close()
+			err = stream.Receive(&pingv1.SumResponse{})
+			assert.Equal(t, connect.CodeOf(err), connect.CodeUnauthenticated)
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		opts []connecthttp.Option
+	}{
+		{name: "connect"},
+		{name: "grpc", opts: []connecthttp.Option{connecthttp.WithGRPC()}},
+		{name: "grpcweb", opts: []connecthttp.Option{connecthttp.WithGRPCWeb()}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			run(t, tt.opts...)
+		})
+	}
+}
+
 func TestStreamForServer(t *testing.T) {
 	t.Parallel()
 	newPingClient := func(t *testing.T, pingServer pingv1connect.PingServiceHandler) pingv1connect.PingServiceClient {
