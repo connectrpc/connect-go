@@ -185,13 +185,6 @@ func (hc *errorTranslatingHandlerConnCloser) Close(err error) error {
 	return hc.fromWire(closeErr)
 }
 
-func (hc *errorTranslatingHandlerConnCloser) getHTTPMethod() string {
-	if methoder, ok := hc.handlerConnCloser.(interface{ getHTTPMethod() string }); ok {
-		return methoder.getHTTPMethod()
-	}
-	return http.MethodPost
-}
-
 // wrapHandlerConnWithCodedErrors ensures that we (1) scrub handler errors
 // before writing them to the network, and (2) return *Errors (or io.EOF) from
 // all exported APIs.
