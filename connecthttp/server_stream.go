@@ -122,8 +122,6 @@ func newProcedureHandler(server *connect.Server, spec connect.Spec, opts *option
 	singleRequest := unary || spec.StreamType == connect.StreamTypeServer
 	implementation := func(ctx context.Context, conn streamingHandlerConn, info *connect.CallInfo) error {
 		info.Spec = spec
-		info.PeerAddr = conn.Peer().Addr
-		info.Protocol = conn.Peer().Protocol
 		fromHTTPHeader(info.RequestHeader(), conn.RequestHeader())
 		stream := &handlerStream{conn: conn, info: info, unary: unary, singleRequest: singleRequest}
 		err := server.Call(ctx, spec.Procedure, info, stream)
