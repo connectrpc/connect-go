@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectgzip"
 	"connectrpc.com/connect/v2/connectproto"
 	"connectrpc.com/connect/v2/internal/assert"
 	pingv1 "connectrpc.com/connect/v2/internal/gen/connect/ping/v1"
@@ -702,4 +704,142 @@ func TestSetTimeout(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestConnectUnaryUnmarshalerContentLengthHint(t *testing.T) {
+	t.Parallel()
+	// captured records the buffer the unmarshaler hands to the codec. For
+	// an uncompressed body, that's the buffer the body was read into.
+	type captured struct {
+		data     []byte
+		capacity int
+	}
+	unmarshalInto := func(c *captured) func(context.Context, io.Reader, any) error {
+		return func(_ context.Context, r io.Reader, _ any) error {
+			buf, ok := r.(*bytes.Buffer)
+			if !ok {
+				return fmt.Errorf("got reader %T, want *bytes.Buffer", r)
+			}
+			c.capacity = buf.Cap()
+			c.data = bytes.Clone(buf.Bytes())
+			return nil
+		}
+	}
+	// Larger than bufferpool's recycle limit, so a pooled buffer can't already
+	// have enough capacity, and large enough that geometric growth from the
+	// pool's initial size overshoots noticeably.
+	const size = 20 * 1024 * 1024
+	payload := bytes.Repeat([]byte("x"), size)
+
+	t.Run("exact length reserves room for EOF probe", func(t *testing.T) {
+		t.Parallel()
+		var got captured
+		unmarshaler := connectUnaryUnmarshaler{
+			ctx:           t.Context(),
+			reader:        bytes.NewReader(payload),
+			contentLength: size,
+		}
+		assert.Nil(t, unmarshaler.UnmarshalFunc(nil, unmarshalInto(&got)))
+		assert.Equal(t, len(got.data), size)
+		assert.True(t, got.capacity >= size+bytes.MinRead, assert.Sprintf("capacity %d", got.capacity))
+		// Without the hint, or without room for the EOF probe, the buffer
+		// doubles to at least 2*size.
+		assert.True(t, got.capacity < size+size/4, assert.Sprintf("capacity %d", got.capacity))
+	})
+	t.Run("unknown length falls back", func(t *testing.T) {
+		t.Parallel()
+		var got captured
+		unmarshaler := connectUnaryUnmarshaler{
+			ctx:           t.Context(),
+			reader:        bytes.NewReader(payload),
+			contentLength: -1,
+		}
+		assert.Nil(t, unmarshaler.UnmarshalFunc(nil, unmarshalInto(&got)))
+		assert.Equal(t, len(got.data), size)
+	})
+	t.Run("understated length still reads whole body", func(t *testing.T) {
+		t.Parallel()
+		var got captured
+		unmarshaler := connectUnaryUnmarshaler{
+			ctx:           t.Context(),
+			reader:        bytes.NewReader(payload),
+			contentLength: 10,
+		}
+		assert.Nil(t, unmarshaler.UnmarshalFunc(nil, unmarshalInto(&got)))
+		assert.Equal(t, len(got.data), size)
+	})
+	t.Run("overstated length is bounded", func(t *testing.T) {
+		t.Parallel()
+		var got captured
+		unmarshaler := connectUnaryUnmarshaler{
+			ctx:           t.Context(),
+			reader:        strings.NewReader("hello"),
+			contentLength: 1 << 50,
+		}
+		assert.Nil(t, unmarshaler.UnmarshalFunc(nil, unmarshalInto(&got)))
+		assert.Equal(t, string(got.data), "hello")
+		assert.True(t, got.capacity <= 2*(maxReadSizeHint+bytes.MinRead), assert.Sprintf("capacity %d", got.capacity))
+	})
+	t.Run("limit enforced when length is understated", func(t *testing.T) {
+		t.Parallel()
+		unmarshaler := connectUnaryUnmarshaler{
+			ctx:           t.Context(),
+			reader:        bytes.NewReader(payload[:1000]),
+			readMaxBytes:  100,
+			contentLength: 10,
+		}
+		err := unmarshaler.UnmarshalFunc(nil, unmarshalInto(&captured{}))
+		assert.NotNil(t, err)
+		assert.Equal(t, err.Code(), connect.CodeResourceExhausted)
+	})
+	t.Run("length over limit falls back and fails on bytes read", func(t *testing.T) {
+		t.Parallel()
+		unmarshaler := connectUnaryUnmarshaler{
+			ctx:           t.Context(),
+			reader:        bytes.NewReader(payload[:1000]),
+			readMaxBytes:  100,
+			contentLength: 1000,
+		}
+		assert.Equal(t, unmarshaler.readSizeHint(), 0)
+		err := unmarshaler.UnmarshalFunc(nil, unmarshalInto(&captured{}))
+		assert.NotNil(t, err)
+		assert.Equal(t, err.Code(), connect.CodeResourceExhausted)
+	})
+	t.Run("decompressed size is limited", func(t *testing.T) {
+		t.Parallel()
+		pool := newCompressionPool(connectgzip.New())
+		src := bytes.NewBuffer(bytes.Clone(payload[:1000]))
+		var compressed bytes.Buffer
+		assert.Nil(t, pool.Compress(&compressed, src))
+		assert.True(t, compressed.Len() < 100, assert.Sprintf("compressed size %d", compressed.Len()))
+		unmarshaler := connectUnaryUnmarshaler{
+			ctx:             t.Context(),
+			reader:          bytes.NewReader(compressed.Bytes()),
+			compressionPool: pool,
+			readMaxBytes:    100,
+			contentLength:   int64(compressed.Len()),
+		}
+		err := unmarshaler.UnmarshalFunc(nil, unmarshalInto(&captured{}))
+		assert.NotNil(t, err)
+		assert.Equal(t, err.Code(), connect.CodeResourceExhausted)
+	})
+	t.Run("compressed body decompresses", func(t *testing.T) {
+		t.Parallel()
+		pool := newCompressionPool(connectgzip.New())
+		src := bytes.NewBuffer(bytes.Clone(payload[:1000]))
+		var compressed bytes.Buffer
+		assert.Nil(t, pool.Compress(&compressed, src))
+		var got captured
+		unmarshaler := connectUnaryUnmarshaler{
+			ctx:             t.Context(),
+			reader:          bytes.NewReader(compressed.Bytes()),
+			compressionPool: pool,
+			contentLength:   int64(compressed.Len()),
+		}
+		var stats connect.MessageStats
+		unmarshaler.stats = &stats
+		assert.Nil(t, unmarshaler.UnmarshalFunc(nil, unmarshalInto(&got)))
+		assert.Equal(t, got.data, payload[:1000])
+		assert.Equal(t, stats.CompressedSize, compressed.Len())
+	})
 }
