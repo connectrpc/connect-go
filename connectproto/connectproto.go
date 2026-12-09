@@ -108,9 +108,9 @@ func (c *BinaryCodec) MarshalWriteStable(_ context.Context, dst io.Writer, msg a
 	return c.marshalBinary(dst, msg, true /* deterministic */)
 }
 
-// UnmarshalRead decodes binary protobuf from src into msg. The payload is
-// buffered into a pooled buffer before decoding. Protobuf binary decoding
-// needs the whole message.
+// UnmarshalRead decodes binary protobuf from src into msg. It reads src
+// into a pooled buffer before decoding. It decodes a [*bytes.Buffer] in
+// place and drains it. Protobuf binary decoding needs the whole message.
 func (c *BinaryCodec) UnmarshalRead(_ context.Context, src io.Reader, msg any) error {
 	protoMsg, ok := msg.(proto.Message)
 	if !ok {
@@ -215,9 +215,9 @@ func (c *JSONCodec) MarshalWriteStable(_ context.Context, dst io.Writer, msg any
 	return err
 }
 
-// UnmarshalRead decodes protobuf JSON from src into msg. The payload is
-// buffered into a pooled buffer before decoding. protojson does not yet
-// support incremental input.
+// UnmarshalRead decodes protobuf JSON from src into msg. It reads src into
+// a pooled buffer before decoding. It decodes a [*bytes.Buffer] in place
+// and drains it. protojson does not yet support incremental input.
 func (c *JSONCodec) UnmarshalRead(_ context.Context, src io.Reader, msg any) error {
 	protoMsg, ok := msg.(proto.Message)
 	if !ok {
@@ -288,10 +288,15 @@ func marshalAppendWrite(dst io.Writer, sizeHint int, marshalAppend func(dst []by
 	return err
 }
 
-// unmarshalReadAll buffers src into a pooled buffer and decodes it with
-// unmarshal. Read errors from src are returned as-is so typed transport
-// errors (size caps, cancellation) keep their identity.
+// unmarshalReadAll reads src into a pooled buffer and decodes the buffer
+// with unmarshal. The transports pass a [*bytes.Buffer] that holds the
+// whole message. unmarshalReadAll decodes it in place. Read errors from src
+// are returned as-is so typed transport errors (size caps, cancellation)
+// keep their identity.
 func unmarshalReadAll(src io.Reader, unmarshal func(data []byte) error) error {
+	if whole, ok := src.(*bytes.Buffer); ok {
+		return unmarshal(whole.Next(whole.Len()))
+	}
 	buf := bufferpool.Get()
 	defer bufferpool.Put(buf)
 	if _, err := buf.ReadFrom(src); err != nil {
