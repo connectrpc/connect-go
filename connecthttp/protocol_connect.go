@@ -843,6 +843,9 @@ func (hc *connectStreamingHandlerConn) ResponseTrailer() http.Header {
 }
 
 func (hc *connectStreamingHandlerConn) Close(err error) error {
+	if lost := hc.unmarshaler.framingLostErr; lost != nil {
+		err = lost
+	}
 	defer flushResponseWriter(hc.responseWriter)
 	if err := hc.marshaler.MarshalEndStream(err, hc.responseTrailer); err != nil {
 		_ = hc.request.Body.Close()

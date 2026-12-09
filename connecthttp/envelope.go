@@ -134,15 +134,15 @@ func (w *envelopeWriter) write(flags uint8, buffer *bytes.Buffer) *connect.Error
 }
 
 type envelopeReader struct {
-	ctx              context.Context //nolint:containedctx
-	reader           io.Reader
-	limited          io.LimitedReader // avoids allocating one per message
-	bytesRead        int64            // detect trailers-only gRPC responses
-	codec            connect.Codec
-	compressionPool  *compressionPool
-	readMaxBytes     int
-	stats            *connect.MessageStats
-	unreadPayloadErr *connect.Error
+	ctx             context.Context //nolint:containedctx
+	reader          io.Reader
+	limited         io.LimitedReader // avoids allocating one per message
+	bytesRead       int64            // detect trailers-only gRPC responses
+	codec           connect.Codec
+	compressionPool *compressionPool
+	readMaxBytes    int
+	stats           *connect.MessageStats
+	framingLostErr  *connect.Error
 }
 
 // Read reads the next enveloped message into a pooled buffer, decompressing
@@ -153,8 +153,8 @@ type envelopeReader struct {
 // data follows it, and leaves the message for the caller to interpret.
 func (r *envelopeReader) Read() (*bytes.Buffer, uint8, *connect.Error) {
 	buffer := bufferpool.Get()
-	if r.unreadPayloadErr != nil {
-		return buffer, 0, r.unreadPayloadErr
+	if r.framingLostErr != nil {
+		return buffer, 0, r.framingLostErr
 	}
 	// Read the prefix into the buffer's spare capacity. It isn't kept: the
 	// message overwrites it.
@@ -185,8 +185,8 @@ func (r *envelopeReader) Read() (*bytes.Buffer, uint8, *connect.Error) {
 	flags := prefix[0]
 	size := int64(binary.BigEndian.Uint32(prefix[1:envelopePrefixSize]))
 	if r.readMaxBytes > 0 && size > int64(r.readMaxBytes) {
-		r.unreadPayloadErr = connect.Errorf(connect.CodeResourceExhausted, "message size %d is larger than configured max %d", size, r.readMaxBytes)
-		return buffer, 0, r.unreadPayloadErr
+		r.framingLostErr = connect.Errorf(connect.CodeResourceExhausted, "message size %d is larger than configured max %d", size, r.readMaxBytes)
+		return buffer, 0, r.framingLostErr
 	}
 	// The buffer grows as bytes arrive since size comes from the peer.
 	r.limited = io.LimitedReader{R: r.reader, N: size}
