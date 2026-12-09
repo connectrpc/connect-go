@@ -129,11 +129,8 @@ func WithCompressMinBytes(n int) Option {
 // to each Protobuf message, not to the stream as a whole.
 //
 // Receiving a message over the limit returns a [connect.CodeResourceExhausted]
-// error. If the message's length prefix is over the limit, the message isn't
-// read, every later receive on the stream returns the same error, and the
-// error ends the RPC whatever the handler returns. A compressed message that
-// only passes the limit once decompressed is skipped, and later messages can
-// still be received.
+// error. The error ends the stream. Every later receive returns it, and it
+// ends the RPC whatever the handler returns.
 //
 // Both clients and handlers default to a limit of 4 MiB. Setting
 // WithReadMaxBytes to zero allows any message size.

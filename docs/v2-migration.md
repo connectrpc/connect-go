@@ -486,6 +486,11 @@ improve safety, v2 introduces a default limit of 4 MiB per message, which can
 be overridden using `WithReadMaxBytes`. Messages exceeding this limit fail with
 the `CodeResourceExhausted` error code.
 
+In v1, a stream could keep receiving after an oversized message. In v2, the
+error ends the stream. Every later receive returns it, and it becomes the RPC's
+status whatever the handler returns. The same applies to a compressed message
+that fails to decompress.
+
 To prevent unexpected runtime behavior changes during upgrades, the migration
 tool preserves the v1 unbounded behavior by default:
 

@@ -527,8 +527,8 @@ func (hc *grpcHandlerConn) ResponseTrailer() http.Header {
 }
 
 func (hc *grpcHandlerConn) Close(err error) (retErr error) {
-	if lost := hc.unmarshaler.framingLostErr; lost != nil {
-		err = lost
+	if fatal := hc.unmarshaler.fatalErr.Load(); fatal != nil {
+		err = fatal
 	}
 	defer func() {
 		// We don't want to copy unread portions of the body to /dev/null here: if
