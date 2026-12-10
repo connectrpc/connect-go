@@ -163,6 +163,59 @@ func TestEnvelopeReadGrowsAsBytesArrive(t *testing.T) { //nolint:paralleltest //
 	assert.True(t, after.TotalAlloc-before.TotalAlloc < 1<<20)
 }
 
+// TestEnvelopeReadIsBounded tests that Read stops at the message size plus the
+// discard limit when the peer never stops sending.
+func TestEnvelopeReadIsBounded(t *testing.T) {
+	t.Parallel()
+	oversized := make([]byte, envelopePrefixSize)
+	binary.BigEndian.PutUint32(oversized[1:], 1<<30)
+	endStream := envelopeBytes(connectFlagEnvelopeEndStream, []byte(`{}`))
+	testcases := []struct {
+		name    string
+		input   []byte
+		wrap    func(io.Reader) io.Reader
+		maxRead int64
+	}{
+		{
+			name:    "oversized",
+			input:   oversized,
+			maxRead: envelopePrefixSize,
+		},
+		{
+			name:    "end_stream",
+			input:   endStream,
+			maxRead: int64(len(endStream)) + discardLimit,
+		},
+		{
+			name:  "end_stream_limited_reader",
+			input: endStream,
+			wrap: func(reader io.Reader) io.Reader {
+				return &io.LimitedReader{R: reader, N: 2 * discardLimit}
+			},
+			maxRead: int64(len(endStream)) + discardLimit,
+		},
+	}
+	for _, testcase := range testcases {
+		t.Run(testcase.name, func(t *testing.T) {
+			t.Parallel()
+			counter := &countingReader{reader: io.MultiReader(bytes.NewReader(testcase.input), zeroReader{})}
+			reader := io.Reader(counter)
+			if testcase.wrap != nil {
+				reader = testcase.wrap(reader)
+			}
+			rdr := envelopeReader{
+				ctx:          t.Context(),
+				reader:       reader,
+				readMaxBytes: 1024,
+			}
+			data, _, err := rdr.Read()
+			defer bufferpool.Put(data)
+			assert.NotNil(t, err)
+			assert.True(t, counter.n <= testcase.maxRead)
+		})
+	}
+}
+
 // TestEnvelopeReadEndStream tests that Read keeps the end-stream message
 // when the read draining the rest of the stream fails without a code. Over
 // HTTP/1.1, http.Transport closes the connection after a failed request body

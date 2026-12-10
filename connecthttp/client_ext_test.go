@@ -1128,6 +1128,22 @@ func TestClientConditionalOptions(t *testing.T) {
 	}
 }
 
+func TestClientUnlimitedReadBoundsErrorBody(t *testing.T) {
+	t.Parallel()
+	server := memhttptest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"internal","message":"` + strings.Repeat("a", 8<<20) + `"}`))
+	}))
+	client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+		server.Client(),
+		server.URL(),
+		connecthttp.WithReadMaxBytes(0),
+	)))
+	_, err := client.Ping(t.Context(), &pingv1.PingRequest{})
+	assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
+}
+
 func TestClientResponseContentTypeParameters(t *testing.T) {
 	t.Parallel()
 	pingServer := &pluggablePingServer{
