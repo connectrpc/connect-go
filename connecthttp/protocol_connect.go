@@ -551,11 +551,15 @@ func (cc *connectUnaryClientConn) validateResponse(response *http.Response) *con
 
 // unmarshalResponseError reads the JSON error body of a non-200 response.
 func (cc *connectUnaryClientConn) unmarshalResponseError(response *http.Response) *connect.Error {
+	readMaxBytes := cc.unmarshaler.readMaxBytes
+	if readMaxBytes <= 0 {
+		readMaxBytes = discardLimit
+	}
 	unmarshaler := connectUnaryUnmarshaler{
 		ctx:             cc.unmarshaler.ctx,
 		reader:          response.Body,
 		compressionPool: cc.unmarshaler.compressionPool,
-		readMaxBytes:    cc.unmarshaler.readMaxBytes,
+		readMaxBytes:    readMaxBytes,
 	}
 	var wireErr connectWireError
 	jsonUnmarshaller := func(_ context.Context, src io.Reader, msg any) error {
