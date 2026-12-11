@@ -420,6 +420,10 @@ type Spec struct {
 // After the headers are flushed, later mutations to the request headers may
 // not affect the request.
 //
+// The response headers are available on the CallInfo once the first Receive
+// returns. To get them before a response message arrives, call
+// [CallInfo.AwaitResponseHeader]. Not all transports support it.
+//
 // Send transmits request messages, and Receive reads response messages. The
 // msg passed to Send and Receive must match the message type described by the
 // stream's [Spec]. Generated wrappers expose typed methods for the legal
@@ -744,7 +748,72 @@ type CallInfo struct {
 	TransportInfo any
 
 	request, response, trailer Header
+	awaitResponseHeader        func() error
 }
+
+// AwaitResponseHeader blocks until the response headers arrive, without
+// waiting for a response message. Then [CallInfo.ResponseHeader] returns
+// them. It is for the client side of a streaming RPC. There, the first
+// [ClientStream.Receive] waits for both the headers and the first response
+// message. That can deadlock a bidi stream if the server waits for a request
+// message before it responds.
+//
+// AwaitResponseHeader opens the stream if it isn't open yet. The first
+// [ClientStream.Receive] also does this. AwaitResponseHeader is idempotent.
+// It is a receive-side operation, so do not call it concurrently with
+// [ClientStream.Receive].
+//
+// If the RPC ends before the response headers arrive, AwaitResponseHeader
+// returns io.EOF. Check for it with [errors.Is]. Then call
+// [ClientStream.Receive] to get the outcome of the RPC.
+//
+// AwaitResponseHeader returns an error that matches [errors.ErrUnsupported]
+// in these cases:
+//   - The CallInfo is from [CallInfoForServerContext].
+//   - The CallInfo is from [NewClientContext], but no RPC has started with
+//     that context yet.
+//   - The transport of the RPC doesn't support AwaitResponseHeader.
+func (c *CallInfo) AwaitResponseHeader() error {
+	if c.awaitResponseHeader == nil {
+		return errAwaitResponseHeaderUnsupported
+	}
+	return c.awaitResponseHeader()
+}
+
+// SetAwaitResponseHeader installs the function that
+// [CallInfo.AwaitResponseHeader] calls. It is only for [Transport]
+// implementations. Applications must not call it: it replaces the function
+// that the transport installed for the call.
+//
+// A transport that supports AwaitResponseHeader calls SetAwaitResponseHeader
+// in [Transport.NewClientStream], on the CallInfo from
+// [CallInfoForClientContext], before it returns the stream. A transport that
+// doesn't support AwaitResponseHeader doesn't call it. Before each RPC,
+// [Client] removes the function that an earlier RPC installed on the
+// CallInfo.
+//
+// The await function must do the following:
+//   - Open the stream if it isn't open yet. The first [ClientStream.Receive]
+//     also does this.
+//   - Block until the response headers arrive. Then copy them into
+//     [CallInfo.ResponseHeader] and return nil.
+//   - Not consume a response message. After await returns, the next Receive
+//     returns the first response message.
+//   - Return nil at once if the response headers have already arrived.
+//   - Return io.EOF if the RPC ends for any reason before the response
+//     headers arrive. This includes a failure to open the stream, the end of
+//     the call's context, and [ClientStream.Close]. The next Receive returns
+//     the outcome of the RPC.
+//
+// Callers don't call await concurrently with [ClientStream.Receive].
+func (c *CallInfo) SetAwaitResponseHeader(await func() error) {
+	c.awaitResponseHeader = await
+}
+
+var errAwaitResponseHeaderUnsupported = fmt.Errorf(
+	"connect: AwaitResponseHeader isn't supported for this call: %w",
+	errors.ErrUnsupported,
+)
 
 // RequestHeader returns the request headers. The client sets them before the
 // first Send, and the server reads them.
@@ -1178,6 +1247,7 @@ func ensureClientContext(ctx context.Context) context.Context {
 		info.RequestEncoding = ""
 		info.ResponseEncoding = ""
 		info.TransportInfo = nil
+		info.awaitResponseHeader = nil
 		info.SendStats = MessageStats{}
 		info.ReceiveStats = MessageStats{}
 		clear(info.response.store)
