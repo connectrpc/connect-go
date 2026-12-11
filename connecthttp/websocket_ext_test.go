@@ -162,14 +162,6 @@ func TestWebSocketWire(t *testing.T) {
 			return nil
 		},
 	})
-	lateHeadersServer := newWebSocketServer(t, &pluggablePingServer{
-		cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
-			<-ctx.Done()
-			info, _ := connect.CallInfoForServerContext(ctx)
-			info.ResponseHeader().Set("X-Send-Headers", connect.CodeOf(stream.SendHeaders()).String())
-			return nil
-		},
-	})
 	bigTrailer := strings.Repeat("a", 32)
 	endStreamLimitServer := newWebSocketServer(t, &pluggablePingServer{
 		sum: func(ctx context.Context, _ pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
@@ -288,16 +280,6 @@ func TestWebSocketWire(t *testing.T) {
 				textFrame(`B{"sum":"1"}`),
 				textFrame(`B{"sum":"2"}`),
 				textFrame("S{}"),
-			},
-		},
-		{
-			name:   "send_headers_after_deadline",
-			server: lateHeadersServer,
-			query:  "?connect-timeout-ms=10",
-			send:   []websocketFrame{textFrame("M[]"), textFrame("C")},
-			want: []websocketFrame{
-				textFrame(`M[["x-send-headers","deadline_exceeded"]]`),
-				textFrame(`S{"error":{"code":"deadline_exceeded","message":"context deadline exceeded"}}`),
 			},
 		},
 		{
@@ -1258,12 +1240,15 @@ func TestWebSocketClientDisconnect(t *testing.T) {
 func TestWebSocketServerContextEndsWhileHandlerRuns(t *testing.T) {
 	t.Parallel()
 	// The handler sets metadata after its context ends. Run with -race.
+	//
+	// The deadline subtests run in a synctest bubble. With a real clock, a
+	// slow scheduler can let the 10ms deadline pass before the server reads
+	// M. Then the server ends the RPC without calling the handler.
 	newServer := func(t *testing.T, handlerDone chan<- struct{}) *memhttp.Server {
 		t.Helper()
 		return newWebSocketServer(t, &pluggablePingServer{
 			cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
 				defer close(handlerDone)
-				// Under load the 10ms deadline can end Receive first.
 				_, _ = stream.Receive()
 				<-ctx.Done()
 				info, _ := connect.CallInfoForServerContext(ctx)
@@ -1284,16 +1269,43 @@ func TestWebSocketServerContextEndsWhileHandlerRuns(t *testing.T) {
 	})
 	t.Run("deadline", func(t *testing.T) {
 		t.Parallel()
-		handlerDone := make(chan struct{})
-		server := newServer(t, handlerDone)
-		conn := dialWebSocket(t, server, pingv1connect.PingServiceCumSumProcedure+"?connect-timeout-ms=10", "connectrpc.1+json", nil)
-		assert.Nil(t, writeFrames(t.Context(), conn, textFrame("M[]"), textFrame("C")))
-		frames, closeErr := readFrames(t.Context(), conn)
-		<-handlerDone
-		assert.Equal(t, closeErr.Code, websocket.StatusNormalClosure)
-		assert.Equal(t, frames, []websocketFrame{
-			textFrame(`M[["x-late","header"]]`),
-			textFrame(`S{"error":{"code":"deadline_exceeded","message":"context deadline exceeded"},"metadata":{"x-late":["trailer"]}}`),
+		synctest.Test(t, func(t *testing.T) {
+			handlerDone := make(chan struct{})
+			server := newServer(t, handlerDone)
+			conn := dialWebSocket(t, server, pingv1connect.PingServiceCumSumProcedure+"?connect-timeout-ms=10", "connectrpc.1+json", nil)
+			assert.Nil(t, writeFrames(t.Context(), conn, textFrame("M[]"), textFrame("C")))
+			frames, closeErr := readFrames(t.Context(), conn)
+			<-handlerDone
+			assert.Equal(t, closeErr.Code, websocket.StatusNormalClosure)
+			assert.Equal(t, frames, []websocketFrame{
+				textFrame(`M[["x-late","header"]]`),
+				textFrame(`S{"error":{"code":"deadline_exceeded","message":"context deadline exceeded"},"metadata":{"x-late":["trailer"]}}`),
+			})
+			// Outlast coder's 5s close handshake before the bubble ends.
+			time.Sleep(10 * time.Second)
+		})
+	})
+	t.Run("send_headers_after_deadline", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			server := newWebSocketServer(t, &pluggablePingServer{
+				cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+					<-ctx.Done()
+					info, _ := connect.CallInfoForServerContext(ctx)
+					info.ResponseHeader().Set("X-Send-Headers", connect.CodeOf(stream.SendHeaders()).String())
+					return nil
+				},
+			})
+			conn := dialWebSocket(t, server, pingv1connect.PingServiceCumSumProcedure+"?connect-timeout-ms=10", "connectrpc.1+json", nil)
+			assert.Nil(t, writeFrames(t.Context(), conn, textFrame("M[]"), textFrame("C")))
+			frames, closeErr := readFrames(t.Context(), conn)
+			assert.Equal(t, closeErr.Code, websocket.StatusNormalClosure)
+			assert.Equal(t, frames, []websocketFrame{
+				textFrame(`M[["x-send-headers","deadline_exceeded"]]`),
+				textFrame(`S{"error":{"code":"deadline_exceeded","message":"context deadline exceeded"}}`),
+			})
+			// Outlast coder's 5s close handshake before the bubble ends.
+			time.Sleep(10 * time.Second)
 		})
 	})
 }
