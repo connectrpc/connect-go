@@ -50,6 +50,12 @@ type streamPair struct {
 	readEnd    bool        // the client has read the end of the response pipe
 	stopWake   func() bool // releases the context.AfterFunc that wakes waiters
 	headerSent bool
+	// headerAtEnd reports whether the headers were flushed only when the server
+	// returned. In that case, the RPC ended before the server sent any headers.
+	headerAtEnd bool
+	// headerCond wakes a client waiting in awaitResponseHeader. It is separate
+	// from the pipes' conds so flushing headers doesn't wake message waiters.
+	headerCond sync.Cond
 	serverErr  error
 }
 
@@ -69,6 +75,7 @@ func (p *streamPair) dispatch() {
 		defer p.mu.Unlock()
 		p.request.cond.Broadcast()
 		p.response.cond.Broadcast()
+		p.headerCond.Broadcast()
 	})
 	go p.run()
 }
@@ -81,6 +88,7 @@ func (p *streamPair) run() {
 		if r := recover(); r != nil {
 			p.serverErr = connect.Errorf(connect.CodeInternal, "panic in server: %v", r)
 		}
+		p.headerAtEnd = !p.headerSent
 		p.flushHeaders()
 		if p.clientInfo != nil {
 			syncHeader(p.clientInfo.ResponseTrailer(), p.serverInfo.ResponseTrailer())
@@ -93,12 +101,14 @@ func (p *streamPair) run() {
 
 // flushHeaders copies the response headers to the client once, as the
 // server's first Send or SendHeaders puts them on the wire. Later changes to
-// the server's headers are not sent. The caller must hold mu.
+// the server's headers are not sent. It wakes a client waiting in
+// awaitResponseHeader. The caller must hold mu.
 func (p *streamPair) flushHeaders() {
 	if p.headerSent {
 		return
 	}
 	p.headerSent = true
+	p.headerCond.Broadcast()
 	if p.clientInfo != nil {
 		syncHeader(p.clientInfo.ResponseHeader(), p.serverInfo.ResponseHeader())
 	}
@@ -215,8 +225,10 @@ func newClientStream(ctx context.Context, t *transport, spec connect.Spec) *clie
 	stream.server.p = &stream.streamPair
 	stream.request.cond.L = &stream.mu
 	stream.response.cond.L = &stream.mu
+	stream.headerCond.L = &stream.mu
 	if stream.clientInfo != nil {
 		stream.clientInfo.Spec = spec
+		stream.clientInfo.SetAwaitResponseHeader(stream.awaitResponseHeader)
 	}
 	return stream
 }
@@ -235,6 +247,23 @@ func (s *clientStream) CloseSend() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.request.close()
+	return nil
+}
+
+// awaitResponseHeader implements [connect.CallInfo.AwaitResponseHeader].
+func (s *clientStream) awaitResponseHeader() error {
+	s.dispatch()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for !s.headerSent {
+		if s.ctx.Err() != nil {
+			return io.EOF // Receive reports the cancellation.
+		}
+		s.headerCond.Wait()
+	}
+	if s.headerAtEnd {
+		return io.EOF
+	}
 	return nil
 }
 

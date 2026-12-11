@@ -146,7 +146,8 @@ type protocolClient interface {
 }
 
 // streamingClientConn is the client's view of a bidirectional message exchange,
-// plus a method for registering a hook when the HTTP request is actually sent.
+// plus methods for registering hooks when the HTTP request is actually sent
+// and for waiting on the response headers.
 type streamingClientConn interface {
 	Send(any) error
 	RequestHeader() http.Header
@@ -158,6 +159,9 @@ type streamingClientConn interface {
 
 	onRequestSend(fn func(*http.Request))
 	onResponseReceive(fn func(*http.Response))
+	// awaitResponseHeader blocks until the response headers arrive. It
+	// returns io.EOF if no response arrived.
+	awaitResponseHeader() error
 }
 
 // errorTranslatingHandlerConnCloser wraps a handlerConnCloser to ensure that
