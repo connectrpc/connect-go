@@ -25,10 +25,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -347,6 +349,224 @@ func TestConnectionDropped(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestConnectionReset(t *testing.T) {
+	t.Parallel()
+	// A reset observed by the client is a transport failure, not the caller
+	// canceling, so it must be CodeUnavailable. Retries remain the caller's
+	// responsibility and are safe only for idempotent RPCs.
+	resetErrs := map[string]error{
+		"ECONNRESET": &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)},
+		"EPIPE":      &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)},
+	}
+	pingServer := &pluggablePingServer{
+		ping: func(context.Context, *connect.Request[pingv1.PingRequest]) (*connect.Response[pingv1.PingResponse], error) {
+			return connect.NewResponse(&pingv1.PingResponse{}), nil
+		},
+		countUp: func(_ context.Context, _ *connect.Request[pingv1.CountUpRequest], stream *connect.ServerStream[pingv1.CountUpResponse]) error {
+			if err := stream.Send(&pingv1.CountUpResponse{}); err != nil {
+				return err
+			}
+			return connect.NewError(connect.CodeResourceExhausted, errors.New("server error"))
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(pingv1connect.NewPingServiceHandler(pingServer))
+	server := memhttptest.NewServer(t, mux)
+	// withBody wraps each response body with newBody.
+	withBody := func(newBody func(io.ReadCloser) io.ReadCloser) httpClientFunc {
+		return func(req *http.Request) (*http.Response, error) {
+			res, err := server.Client().Do(req)
+			if err != nil {
+				return nil, err
+			}
+			res.Body = newBody(res.Body)
+			return res, nil
+		}
+	}
+	// receiveErr receives until the stream ends and returns its error.
+	receiveErr := func(stream *connect.ServerStreamForClient[pingv1.CountUpResponse]) error {
+		for stream.Receive() {
+		}
+		return stream.Err()
+	}
+	for _, protocol := range []string{connect.ProtocolConnect, connect.ProtocolGRPC, connect.ProtocolGRPCWeb} {
+		var opts []connect.ClientOption
+		switch protocol {
+		case connect.ProtocolGRPC:
+			opts = []connect.ClientOption{connect.WithGRPC()}
+		case connect.ProtocolGRPCWeb:
+			opts = []connect.ClientOption{connect.WithGRPCWeb()}
+		}
+		newClient := func(httpClient connect.HTTPClient) pingv1connect.PingServiceClient {
+			return pingv1connect.NewPingServiceClient(httpClient, server.URL(), opts...)
+		}
+		for name, resetErr := range resetErrs {
+			t.Run(protocol+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				t.Run("do", func(t *testing.T) {
+					t.Parallel()
+					client := newClient(httpClientFunc(func(*http.Request) (*http.Response, error) {
+						return nil, resetErr
+					}))
+					_, err := client.Ping(t.Context(), connect.NewRequest(&pingv1.PingRequest{}))
+					assert.Equal(t, connect.CodeOf(err), connect.CodeUnavailable)
+					stream, err := client.CountUp(t.Context(), connect.NewRequest(&pingv1.CountUpRequest{}))
+					if err == nil {
+						assert.False(t, stream.Receive())
+						err = stream.Err()
+						assert.Nil(t, stream.Close())
+					}
+					assert.Equal(t, connect.CodeOf(err), connect.CodeUnavailable)
+				})
+				t.Run("read", func(t *testing.T) {
+					t.Parallel()
+					client := newClient(withBody(func(body io.ReadCloser) io.ReadCloser {
+						return &resetBody{ReadCloser: body, readErr: resetErr}
+					}))
+					_, err := client.Ping(t.Context(), connect.NewRequest(&pingv1.PingRequest{}))
+					assert.Equal(t, connect.CodeOf(err), connect.CodeUnavailable)
+					stream, err := client.CountUp(t.Context(), connect.NewRequest(&pingv1.CountUpRequest{}))
+					if !assert.Nil(t, err) {
+						return
+					}
+					assert.False(t, stream.Receive())
+					assert.Equal(t, connect.CodeOf(stream.Err()), connect.CodeUnavailable)
+					assert.Nil(t, stream.Close())
+				})
+				t.Run("close", func(t *testing.T) {
+					t.Parallel()
+					client := newClient(withBody(func(body io.ReadCloser) io.ReadCloser {
+						return &resetBody{ReadCloser: body, closeErr: resetErr}
+					}))
+					stream, err := client.CountUp(t.Context(), connect.NewRequest(&pingv1.CountUpRequest{}))
+					if !assert.Nil(t, err) {
+						return
+					}
+					assert.Equal(t, connect.CodeOf(receiveErr(stream)), connect.CodeResourceExhausted)
+					// The response body is first closed here, so Close reports the
+					// reset.
+					assert.Equal(t, connect.CodeOf(stream.Close()), connect.CodeUnavailable)
+				})
+				t.Run("close_early", func(t *testing.T) {
+					t.Parallel()
+					client := newClient(withBody(func(body io.ReadCloser) io.ReadCloser {
+						return &resetBody{ReadCloser: body, closeErr: resetErr}
+					}))
+					stream, err := client.CountUp(t.Context(), connect.NewRequest(&pingv1.CountUpRequest{}))
+					if !assert.Nil(t, err) {
+						return
+					}
+					if !assert.True(t, stream.Receive()) {
+						return
+					}
+					assert.Equal(t, connect.CodeOf(stream.Close()), connect.CodeUnavailable)
+					assert.Nil(t, stream.Close())
+				})
+				t.Run("unary_close", func(t *testing.T) {
+					t.Parallel()
+					client := newClient(withBody(func(body io.ReadCloser) io.ReadCloser {
+						return &resetBody{ReadCloser: body, closeErr: resetErr}
+					}))
+					_, err := client.Ping(t.Context(), connect.NewRequest(&pingv1.PingRequest{}))
+					// Unary calls return the error from closing the response body.
+					assert.Equal(t, connect.CodeOf(err), connect.CodeUnavailable)
+				})
+				t.Run("read_canceled", func(t *testing.T) {
+					t.Parallel()
+					bodies := make(chan *blockingResetBody, 1)
+					client := newClient(withBody(func(reader io.ReadCloser) io.ReadCloser {
+						body := &blockingResetBody{
+							ReadCloser: reader,
+							started:    make(chan struct{}),
+							release:    make(chan struct{}),
+							err:        resetErr,
+						}
+						bodies <- body
+						return body
+					}))
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					stream, err := client.CountUp(ctx, connect.NewRequest(&pingv1.CountUpRequest{}))
+					if !assert.Nil(t, err) {
+						return
+					}
+					errCh := make(chan error, 1)
+					go func() {
+						errCh <- receiveErr(stream)
+					}()
+					body := <-bodies
+					<-body.started
+					cancel()
+					close(body.release)
+					assert.Equal(t, connect.CodeOf(<-errCh), connect.CodeCanceled)
+				})
+				t.Run("read_deadline", func(t *testing.T) {
+					t.Parallel()
+					bodies := make(chan *blockingResetBody, 1)
+					client := newClient(withBody(func(reader io.ReadCloser) io.ReadCloser {
+						body := &blockingResetBody{
+							ReadCloser: reader,
+							started:    make(chan struct{}),
+							release:    make(chan struct{}),
+							err:        resetErr,
+						}
+						bodies <- body
+						return body
+					}))
+					ctx := newDeadlineContext()
+					stream, err := client.CountUp(ctx, connect.NewRequest(&pingv1.CountUpRequest{}))
+					if !assert.Nil(t, err) {
+						return
+					}
+					errCh := make(chan error, 1)
+					go func() {
+						errCh <- receiveErr(stream)
+					}()
+					body := <-bodies
+					<-body.started
+					ctx.expire()
+					close(body.release)
+					assert.Equal(t, connect.CodeOf(<-errCh), connect.CodeDeadlineExceeded)
+				})
+				t.Run("close_canceled", func(t *testing.T) {
+					t.Parallel()
+					client := newClient(withBody(func(body io.ReadCloser) io.ReadCloser {
+						return &resetBody{ReadCloser: body, closeErr: resetErr}
+					}))
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					stream, err := client.CountUp(ctx, connect.NewRequest(&pingv1.CountUpRequest{}))
+					if !assert.Nil(t, err) {
+						return
+					}
+					if !assert.True(t, stream.Receive()) {
+						return
+					}
+					cancel()
+					assert.Equal(t, connect.CodeOf(stream.Close()), connect.CodeCanceled)
+				})
+				if protocol == connect.ProtocolGRPC {
+					return // gRPC ends the stream with trailers, not an end-stream message.
+				}
+				t.Run("drain", func(t *testing.T) {
+					t.Parallel()
+					client := newClient(withBody(func(body io.ReadCloser) io.ReadCloser {
+						return &resetBody{ReadCloser: body, eofErr: resetErr}
+					}))
+					stream, err := client.CountUp(t.Context(), connect.NewRequest(&pingv1.CountUpRequest{}))
+					if !assert.Nil(t, err) {
+						return
+					}
+					// The end-stream message arrived in full, so the server's
+					// error wins over the reset.
+					assert.Equal(t, connect.CodeOf(receiveErr(stream)), connect.CodeResourceExhausted)
+					assert.Nil(t, stream.Close())
+				})
+			})
+		}
 	}
 }
 
@@ -998,4 +1218,89 @@ type httpClientFunc func(*http.Request) (*http.Response, error)
 
 func (fn httpClientFunc) Do(req *http.Request) (*http.Response, error) {
 	return fn(req)
+}
+
+// resetBody simulates a connection reset on a response body. readErr fails
+// the first Read, eofErr replaces io.EOF, and closeErr fails the first Close.
+type resetBody struct {
+	io.ReadCloser
+
+	readErr  error
+	eofErr   error
+	closeErr error
+	closed   atomic.Bool
+}
+
+func (b *resetBody) Read(data []byte) (int, error) {
+	if b.readErr != nil {
+		return 0, b.readErr
+	}
+	n, err := b.ReadCloser.Read(data)
+	if b.eofErr != nil && errors.Is(err, io.EOF) {
+		err = b.eofErr
+	}
+	return n, err
+}
+
+func (b *resetBody) Close() error {
+	if b.closed.Swap(true) {
+		return nil
+	}
+	if err := b.ReadCloser.Close(); err != nil {
+		return err
+	}
+	return b.closeErr
+}
+
+// deadlineContext expires only when expire is called, so a test can make a
+// deadline race deterministic without a wall-clock timeout.
+type deadlineContext struct {
+	done chan struct{}
+	once sync.Once
+}
+
+func newDeadlineContext() *deadlineContext {
+	return &deadlineContext{done: make(chan struct{})}
+}
+
+func (c *deadlineContext) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
+func (c *deadlineContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *deadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *deadlineContext) Value(any) any {
+	return nil
+}
+
+func (c *deadlineContext) expire() {
+	c.once.Do(func() { close(c.done) })
+}
+
+// blockingResetBody blocks its first Read until release is closed, then
+// returns err. It lets a test cancel or expire the context mid-read.
+type blockingResetBody struct {
+	io.ReadCloser
+
+	started chan struct{}
+	release chan struct{}
+	err     error
+	once    sync.Once
+}
+
+func (b *blockingResetBody) Read([]byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return 0, b.err
 }

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -79,6 +80,69 @@ func TestCodeOf(t *testing.T) {
 	var nilErr *Error
 	assert.Equal(t, CodeOf(nilErr), CodeUnknown)
 	assert.Equal(t, CodeOf(fmt.Errorf("wrapped: %w", nilErr)), CodeUnknown)
+}
+
+func TestWrapIfClientTransportError(t *testing.T) {
+	t.Parallel()
+	assert.Nil(t, wrapIfClientTransportError(nil))
+	tests := []struct {
+		name          string
+		err           error
+		wantCode      Code
+		wantUnchanged bool
+	}{
+		{
+			name:          "generic",
+			err:           errors.New("boom"),
+			wantCode:      CodeUnknown,
+			wantUnchanged: true,
+		},
+		{
+			name:          "non-reset syscall",
+			err:           fmt.Errorf("read: %w", syscall.ECONNREFUSED),
+			wantCode:      CodeUnknown,
+			wantUnchanged: true,
+		},
+		{
+			name:          "already coded",
+			err:           NewError(CodeCanceled, errors.New("canceled")),
+			wantCode:      CodeCanceled,
+			wantUnchanged: true,
+		},
+		{
+			name:     "EPIPE",
+			err:      fmt.Errorf("read: %w", syscall.EPIPE),
+			wantCode: CodeUnavailable,
+		},
+		{
+			name:     "ECONNRESET",
+			err:      fmt.Errorf("read: %w", syscall.ECONNRESET),
+			wantCode: CodeUnavailable,
+		},
+		{
+			name:     "client disconnected",
+			err:      errors.New(clientDisconnectedMessage),
+			wantCode: CodeUnavailable,
+		},
+		{
+			name:     "stream closed",
+			err:      errors.New(streamClosedMessage),
+			wantCode: CodeUnavailable,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := wrapIfClientTransportError(test.err)
+			assert.Equal(t, CodeOf(got), test.wantCode)
+			if test.wantUnchanged {
+				// The mapping must return non-reset and already-coded errors unchanged.
+				assert.True(t, got == test.err) //nolint:err113,errorlint
+				return
+			}
+			assert.True(t, errors.Is(got, test.err))
+		})
+	}
 }
 
 func TestErrorTypedNil(t *testing.T) {
