@@ -128,6 +128,10 @@ func WithCompressMinBytes(n int) Option {
 // limits the size of a message that the server can respond with. Limits apply
 // to each Protobuf message, not to the stream as a whole.
 //
+// Receiving a message over the limit returns a [connect.CodeResourceExhausted]
+// error. The error ends the stream. Every later receive returns it, and it
+// ends the RPC whatever the handler returns.
+//
 // Both clients and handlers default to a limit of 4 MiB. Setting
 // WithReadMaxBytes to zero allows any message size.
 //

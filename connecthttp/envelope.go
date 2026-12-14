@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"sync/atomic"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/internal/bufferpool"
@@ -142,6 +143,7 @@ type envelopeReader struct {
 	compressionPool *compressionPool
 	readMaxBytes    int
 	stats           *connect.MessageStats
+	fatalErr        atomic.Pointer[connect.Error]
 }
 
 // Read reads the next enveloped message into a pooled buffer, decompressing
@@ -152,6 +154,9 @@ type envelopeReader struct {
 // data follows it, and leaves the message for the caller to interpret.
 func (r *envelopeReader) Read() (*bytes.Buffer, uint8, *connect.Error) {
 	buffer := bufferpool.Get()
+	if fatal := r.fatalErr.Load(); fatal != nil {
+		return buffer, 0, fatal
+	}
 	// Read the prefix into the buffer's spare capacity. It isn't kept: the
 	// message overwrites it.
 	buffer.Grow(envelopePrefixSize)
@@ -181,12 +186,9 @@ func (r *envelopeReader) Read() (*bytes.Buffer, uint8, *connect.Error) {
 	flags := prefix[0]
 	size := int64(binary.BigEndian.Uint32(prefix[1:envelopePrefixSize]))
 	if r.readMaxBytes > 0 && size > int64(r.readMaxBytes) {
-		n, err := io.CopyN(io.Discard, r.reader, size)
-		r.bytesRead += n
-		if err != nil && !errors.Is(err, io.EOF) {
-			return buffer, 0, connect.Errorf(connect.CodeResourceExhausted, "message is larger than configured max %d - unable to determine message size: %s", r.readMaxBytes, err).WithCause(err)
-		}
-		return buffer, 0, connect.Errorf(connect.CodeResourceExhausted, "message size %d is larger than configured max %d", size, r.readMaxBytes)
+		fatal := connect.Errorf(connect.CodeResourceExhausted, "message size %d is larger than configured max %d", size, r.readMaxBytes)
+		r.fatalErr.Store(fatal)
+		return buffer, 0, fatal
 	}
 	// The buffer grows as bytes arrive since size comes from the peer.
 	r.limited = io.LimitedReader{R: r.reader, N: size}
@@ -218,9 +220,11 @@ func (r *envelopeReader) Read() (*bytes.Buffer, uint8, *connect.Error) {
 	compressedSize := 0
 	if flags&flagEnvelopeCompressed != 0 {
 		if r.compressionPool == nil {
-			return buffer, 0, connect.Errorf(connect.CodeInternal,
+			fatal := connect.Errorf(connect.CodeInternal,
 				"protocol error: sent compressed message without compression support",
 			)
+			r.fatalErr.Store(fatal)
+			return buffer, 0, fatal
 		}
 		if buffer.Len() > 0 {
 			compressedSize = buffer.Len()
@@ -229,6 +233,7 @@ func (r *envelopeReader) Read() (*bytes.Buffer, uint8, *connect.Error) {
 			bufferpool.Put(buffer)
 			buffer = decompressed
 			if err != nil {
+				r.fatalErr.Store(err)
 				return buffer, 0, err
 			}
 		}

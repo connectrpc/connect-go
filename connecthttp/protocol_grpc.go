@@ -514,6 +514,9 @@ func (hc *grpcHandlerConn) ResponseTrailer() http.Header {
 }
 
 func (hc *grpcHandlerConn) Close(err error) (retErr error) {
+	if fatal := hc.unmarshaler.fatalErr.Load(); fatal != nil {
+		err = fatal
+	}
 	defer func() {
 		// We don't want to copy unread portions of the body to /dev/null here: if
 		// the client hasn't closed the request body, we'll block until the server
