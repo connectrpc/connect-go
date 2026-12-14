@@ -414,11 +414,12 @@ type Spec struct {
 // resources and unblocks any pending operation.
 // [Client.CallUnary] drives this full sequence internally.
 //
-// The first Send or Receive flushes the request headers from
-// [CallInfo.RequestHeader] and opens the stream. Call
-// [ClientStream.SendHeaders] to flush them eagerly without sending a message.
-// After the headers are flushed, later mutations to the request headers may
-// not affect the request.
+// The stream flushes the request headers from [CallInfo.RequestHeader] when
+// it opens, which may be on the first SendHeaders, Send, CloseSend or Receive.
+// Set them before any of those calls, including a Receive started on another
+// goroutine. Later mutations may not affect the request, and a mutation
+// concurrent with the flush is a data race. Call [ClientStream.SendHeaders] to
+// flush them eagerly without sending a message.
 //
 // Send transmits request messages, and Receive reads response messages. The
 // msg passed to Send and Receive must match the message type described by the
@@ -747,7 +748,8 @@ type CallInfo struct {
 }
 
 // RequestHeader returns the request headers. The client sets them before the
-// first Send, and the server reads them.
+// stream's first SendHeaders, Send, CloseSend or Receive, and the server reads
+// them.
 func (c *CallInfo) RequestHeader() *Header { return &c.request }
 
 // ResponseHeader returns the response headers. The server sets them before
