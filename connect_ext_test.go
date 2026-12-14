@@ -3717,7 +3717,10 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 			assert.Equal(t, msg2.Sum, int64(3))
 			assert.Nil(t, stream.CloseRequest())
 			_, err = stream.Receive()
-			assert.NotNil(t, err)
+			assert.ErrorIs(t, err, io.EOF)
+			// Receive after the end returns the end again without re-reading trailers.
+			_, err = stream.Receive()
+			assert.ErrorIs(t, err, io.EOF)
 			assert.Nil(t, stream.CloseResponse())
 
 			assert.True(t, compareValues(callInfo.ResponseHeader().Values("x-custom-key"), []string{"cumsum-success"}))
@@ -3788,6 +3791,8 @@ func TestCallInfoHeadersOnError(t *testing.T) {
 			assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: -99}))
 			_, err = stream.Receive()
 			assert.NotNil(t, err)
+			_, repeatErr := stream.Receive()
+			assert.Equal(t, repeatErr.Error(), err.Error())
 
 			assert.True(t, compareValues(callInfo.ResponseTrailer().Values("x-error-only"), []string{"from-error-only"}))
 			bothSourcesValues := callInfo.ResponseTrailer().Values("x-both-sources")

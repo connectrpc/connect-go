@@ -338,6 +338,7 @@ type grpcClientConn struct {
 	responseHeader   http.Header
 	responseTrailer  http.Header
 	readTrailers     func(*grpcUnmarshaler, *duplexHTTPCall) http.Header
+	receiveErr       error // returned by Receive once the stream has ended
 }
 
 func (cc *grpcClientConn) Spec() Spec {
@@ -365,6 +366,17 @@ func (cc *grpcClientConn) CloseRequest() error {
 }
 
 func (cc *grpcClientConn) Receive(msg any) error {
+	if cc.receiveErr != nil {
+		return cc.receiveErr
+	}
+	if err := cc.receive(msg); err != nil {
+		cc.receiveErr = err
+		return err
+	}
+	return nil
+}
+
+func (cc *grpcClientConn) receive(msg any) error {
 	if _, err := cc.duplexCall.blockUntilResponseReady(); err != nil {
 		return err
 	}
