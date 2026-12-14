@@ -15,6 +15,8 @@
 package connect
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"testing"
 
@@ -157,4 +159,48 @@ func TestHandlerCompressionOptionTest(t *testing.T) {
 		assert.Equal(t, config.CompressionNames, nil)
 		checkPools(t, config)
 	})
+}
+
+// TestDecompressBoundsOversizedRead verifies that rejecting a message that
+// decompresses past readMaxBytes stops decompressing at the limit.
+func TestDecompressBoundsOversizedRead(t *testing.T) {
+	t.Parallel()
+	const readMaxBytes = 1024
+	bomb := &stubDecompressor{reader: io.LimitReader(zeroReader{}, 64<<20)}
+	pool := newCompressionPool(
+		func() Decompressor { return bomb },
+		func() Compressor { return nil },
+	)
+	err := pool.Decompress(&bytes.Buffer{}, &bytes.Buffer{}, readMaxBytes)
+	assert.Equal(t, CodeOf(err), CodeResourceExhausted)
+	assert.True(t, bomb.bytesRead <= readMaxBytes+1, assert.Sprintf("read %d decompressed bytes", bomb.bytesRead))
+	assert.True(t, bomb.closed)
+}
+
+// stubDecompressor is a test [Decompressor] that reads from reader regardless
+// of the source and counts the bytes read.
+type stubDecompressor struct {
+	reader    io.Reader
+	bytesRead int64
+	closed    bool
+}
+
+func (d *stubDecompressor) Read(p []byte) (int, error) {
+	n, err := d.reader.Read(p)
+	d.bytesRead += int64(n)
+	return n, err
+}
+
+func (d *stubDecompressor) Close() error {
+	d.closed = true
+	return nil
+}
+
+func (d *stubDecompressor) Reset(io.Reader) error { return nil }
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
 }
