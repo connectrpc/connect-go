@@ -16,11 +16,14 @@ package connect
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/internal/assert"
@@ -169,6 +172,46 @@ func TestConnectValidateUnaryResponseContentType(t *testing.T) {
 			statusCode:          http.StatusOK,
 			responseContentType: "application/json; charset=utf-8",
 		},
+		{
+			codecName:           codecNameJSON,
+			statusCode:          http.StatusOK,
+			responseContentType: "application/json;charset=utf-8",
+		},
+		{
+			codecName:           codecNameJSON,
+			statusCode:          http.StatusOK,
+			responseContentType: "Application/JSON; Charset=UTF-8",
+		},
+		{
+			codecName:           codecNameJSON,
+			statusCode:          http.StatusOK,
+			responseContentType: "application/json; foo=bar",
+		},
+		{
+			codecName:           codecNameJSON,
+			statusCode:          http.StatusOK,
+			responseContentType: "application/json; a=1; charset=utf-8; b=2",
+		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusOK,
+			responseContentType: "Application/Proto",
+		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusOK,
+			responseContentType: "application/proto; foo=bar",
+		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusOK,
+			responseContentType: "application/proto; charset=utf-8",
+		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusOK,
+			responseContentType: "application/proto; charset=latin1",
+		},
 		// Allowed content-types for error responses.
 		{
 			codecName:           codecNameProto,
@@ -190,6 +233,26 @@ func TestConnectValidateUnaryResponseContentType(t *testing.T) {
 			statusCode:          http.StatusPreconditionFailed,
 			responseContentType: "application/json; charset=utf-8",
 		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusBadRequest,
+			responseContentType: "application/json;charset=utf-8",
+		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusBadRequest,
+			responseContentType: "Application/JSON; Charset=UTF-8",
+		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusBadRequest,
+			responseContentType: "application/json; foo=bar",
+		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusBadRequest,
+			responseContentType: "application/json; foo=bar; charset=utf-8",
+		},
 		// 304 Not Modified for GET request gets a special error, regardless of content-type
 		{
 			codecName:           codecNameProto,
@@ -209,9 +272,30 @@ func TestConnectValidateUnaryResponseContentType(t *testing.T) {
 		},
 		// OK status, invalid content-type
 		{
+			codecName:            codecNameJSON,
+			statusCode:           http.StatusOK,
+			responseContentType:  "application/json; charset=latin1",
+			expectCode:           CodeInternal,
+			expectBadContentType: true,
+		},
+		{
+			codecName:            codecNameJSON,
+			statusCode:           http.StatusOK,
+			responseContentType:  "application/json; a=1; charset=latin1; b=2",
+			expectCode:           CodeInternal,
+			expectBadContentType: true,
+		},
+		{
+			codecName:            codecNameJSONCharsetUTF8,
+			statusCode:           http.StatusOK,
+			responseContentType:  "application/json; charset=latin1",
+			expectCode:           CodeInternal,
+			expectBadContentType: true,
+		},
+		{
 			codecName:            codecNameProto,
 			statusCode:           http.StatusOK,
-			responseContentType:  "application/proto; charset=utf-8",
+			responseContentType:  "application/proto; foo",
 			expectCode:           CodeInternal,
 			expectBadContentType: true,
 		},
@@ -237,6 +321,18 @@ func TestConnectValidateUnaryResponseContentType(t *testing.T) {
 			expectBadContentType: true,
 		},
 		// Error status, invalid content-type, returns code based on HTTP status code
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusBadRequest,
+			responseContentType: "application/json; charset=latin1",
+			expectCode:          httpToCode(http.StatusBadRequest),
+		},
+		{
+			codecName:           codecNameProto,
+			statusCode:          http.StatusBadRequest,
+			responseContentType: "application/json; foo=bar; charset=latin1",
+			expectCode:          httpToCode(http.StatusBadRequest),
+		},
 		{
 			codecName:           codecNameProto,
 			statusCode:          http.StatusNotFound,
@@ -304,6 +400,34 @@ func TestConnectValidateStreamResponseContentType(t *testing.T) {
 			codecName:           codecNameJSON,
 			responseContentType: "application/connect+json",
 		},
+		{
+			codecName:           codecNameJSON,
+			responseContentType: "application/connect+json; charset=utf-8",
+		},
+		{
+			codecName:           codecNameJSON,
+			responseContentType: "Application/Connect+JSON;Charset=UTF-8",
+		},
+		{
+			codecName:           codecNameJSON,
+			responseContentType: "application/connect+json; foo=bar",
+		},
+		{
+			codecName:           codecNameJSON,
+			responseContentType: "application/connect+json; a=1; b=2; charset=utf-8",
+		},
+		{
+			codecName:           codecNameProto,
+			responseContentType: "Application/Connect+Proto",
+		},
+		{
+			codecName:           codecNameProto,
+			responseContentType: "application/connect+proto; foo=bar",
+		},
+		{
+			codecName:           codecNameProto,
+			responseContentType: "application/connect+proto; charset=latin1",
+		},
 		// Mismatched response codec
 		{
 			codecName:           codecNameProto,
@@ -318,8 +442,23 @@ func TestConnectValidateStreamResponseContentType(t *testing.T) {
 		// Disallowed content-types
 		{
 			codecName:           codecNameJSON,
-			responseContentType: "application/connect+json; charset=utf-8",
+			responseContentType: "application/connect+json; charset=latin1",
 			expectCode:          CodeInternal, // *almost* looks right
+		},
+		{
+			codecName:           codecNameJSON,
+			responseContentType: "application/connect+json; a=1; charset=latin1; b=2",
+			expectCode:          CodeInternal,
+		},
+		{
+			codecName:           codecNameProto,
+			responseContentType: "application/connect+proto; foo",
+			expectCode:          CodeInternal,
+		},
+		{
+			codecName:           codecNameProto,
+			responseContentType: "application/connectproto",
+			expectCode:          CodeUnknown,
 		},
 		{
 			codecName:           codecNameProto,
@@ -446,6 +585,82 @@ func TestConnectEncodeTimeout(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, connectEncodeTimeout(test.timeout), test.want)
+		})
+	}
+}
+
+func TestSetTimeout(t *testing.T) {
+	t.Parallel()
+	data := []struct {
+		name             string
+		value            string
+		expectedDuration time.Duration
+		expectedError    error
+	}{
+		{
+			name:          "empty",
+			value:         "",
+			expectedError: errorf(CodeInvalidArgument, "parse timeout: no value supplied"),
+		},
+		{
+			name:             "ok",
+			value:            "100",
+			expectedDuration: 100 * time.Millisecond,
+		},
+		{
+			name:          "plus",
+			value:         "+100",
+			expectedError: errorf(CodeInvalidArgument, `parse timeout: "+100" has non-digit characters`),
+		},
+		{
+			name:          "minus",
+			value:         "-100",
+			expectedError: errorf(CodeInvalidArgument, `parse timeout: "-100" has non-digit characters`),
+		},
+		{
+			name:  "zero",
+			value: "0",
+		},
+		{
+			name:          "long",
+			value:         "123456789801234567890",
+			expectedError: errorf(CodeInvalidArgument, `parse timeout: "123456789801234567890" has >10 digits`),
+		},
+	}
+	handler := connectHandler{}
+	// First, test a missing header.
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	request.Header = http.Header{}
+	ctx, cancel, err := handler.SetTimeout(request)
+	assert.NotNil(t, ctx)
+	_, ok := ctx.Deadline()
+	assert.False(t, ok)
+	assert.Nil(t, cancel)
+	assert.Nil(t, err)
+	for _, d := range data {
+		t.Run(d.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+				request.Header = http.Header{
+					connectHeaderTimeout: []string{d.value},
+				}
+				ctx, cancel, err := handler.SetTimeout(request)
+				if d.expectedError != nil {
+					assert.Nil(t, ctx)
+					assert.Nil(t, cancel)
+					if assert.NotNil(t, err) {
+						assert.Equal(t, err.Error(), d.expectedError.Error())
+					}
+					return
+				}
+				assert.NotNil(t, ctx)
+				assert.NotNil(t, cancel)
+				assert.Nil(t, err)
+				deadline, ok := ctx.Deadline()
+				assert.True(t, ok)
+				assert.Equal(t, deadline, time.Now().Add(d.expectedDuration))
+			})
 		})
 	}
 }

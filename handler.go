@@ -16,6 +16,7 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"net/http"
 )
 
@@ -334,6 +335,12 @@ func (h *Handler) ServeHTTP(responseWriter http.ResponseWriter, request *http.Re
 	}
 	if timeoutErr != nil {
 		_ = connCloser.Close(timeoutErr)
+		return
+	}
+	// A zero timeout expires before the RPC starts. Report it here, since the
+	// implementation may never check its context.
+	if err := ctx.Err(); errors.Is(err, context.DeadlineExceeded) {
+		_ = connCloser.Close(wrapIfContextError(err))
 		return
 	}
 	// Gates run before the implementation, so before the interceptor chain and
