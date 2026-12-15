@@ -585,6 +585,7 @@ type connectStreamingClientConn struct {
 	unmarshaler      connectStreamingUnmarshaler
 	responseHeader   http.Header
 	responseTrailer  http.Header
+	receiveErr       error // returned by Receive once the stream has ended
 }
 
 func (cc *connectStreamingClientConn) Spec() Spec {
@@ -612,6 +613,17 @@ func (cc *connectStreamingClientConn) CloseRequest() error {
 }
 
 func (cc *connectStreamingClientConn) Receive(msg any) error {
+	if cc.receiveErr != nil {
+		return cc.receiveErr
+	}
+	if err := cc.receive(msg); err != nil {
+		cc.receiveErr = err
+		return err
+	}
+	return nil
+}
+
+func (cc *connectStreamingClientConn) receive(msg any) error {
 	if _, err := cc.duplexCall.blockUntilResponseReady(); err != nil {
 		return err
 	}
