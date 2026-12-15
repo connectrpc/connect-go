@@ -78,10 +78,10 @@ func (*protocolConnect) NewHandler(params *protocolHandlerParams) protocolHandle
 	contentTypes := make(map[string]struct{})
 	for _, name := range params.Codecs.Names() {
 		if params.Spec.StreamType == StreamTypeUnary {
-			contentTypes[canonicalizeContentType(connectUnaryContentTypePrefix+name)] = struct{}{}
+			addContentTypes(contentTypes, connectUnaryContentTypePrefix, name)
 			continue
 		}
-		contentTypes[canonicalizeContentType(connectStreamingContentTypePrefix+name)] = struct{}{}
+		addContentTypes(contentTypes, connectStreamingContentTypePrefix, name)
 	}
 
 	return &connectHandler{
@@ -115,19 +115,23 @@ func (h *connectHandler) ContentTypes() map[string]struct{} {
 }
 
 func (*connectHandler) SetTimeout(request *http.Request) (context.Context, context.CancelFunc, error) {
-	timeout := getHeaderCanonical(request.Header, connectHeaderTimeout)
+	timeout, ok := getHeaderCanonicalValid(request.Header, connectHeaderTimeout)
 	if timeout == "" {
+		if ok {
+			// A present key with no value is an invalid argument.
+			return nil, nil, errorf(CodeInvalidArgument, "parse timeout: no value supplied")
+		}
 		return request.Context(), nil, nil
 	}
 	if len(timeout) > 10 {
 		return nil, nil, errorf(CodeInvalidArgument, "parse timeout: %q has >10 digits", timeout)
 	}
-	millis, err := strconv.ParseInt(timeout, 10 /* base */, 64 /* bitsize */)
-	if err != nil {
-		return nil, nil, errorf(CodeInvalidArgument, "parse timeout: %w", err)
-	}
-	if millis < 0 {
-		return nil, nil, errorf(CodeInvalidArgument, "parse timeout: %q is negative", timeout)
+	var millis int64
+	for _, digit := range timeout {
+		if digit < '0' || digit > '9' {
+			return nil, nil, errorf(CodeInvalidArgument, "parse timeout: %q has non-digit characters", timeout)
+		}
+		millis = millis*10 + int64(digit-'0')
 	}
 	ctx, cancel := context.WithTimeout(
 		request.Context(),
@@ -1413,13 +1417,13 @@ func connectValidateUnaryResponseContentType(
 	statusMsg string,
 	responseContentType string,
 ) *Error {
+	canonicalResponseContentType := canonicalizeContentType(responseContentType)
 	if statusCode != http.StatusOK {
 		if statusCode == http.StatusNotModified && httpMethod == http.MethodGet {
 			return NewWireError(CodeUnknown, errNotModifiedClient)
 		}
 		// Error responses must be JSON-encoded.
-		if responseContentType == connectUnaryContentTypePrefix+codecNameJSON ||
-			responseContentType == connectUnaryContentTypePrefix+codecNameJSONCharsetUTF8 {
+		if canonicalResponseContentType == connectUnaryContentTypeJSON {
 			return nil
 		}
 		return NewError(
@@ -1428,7 +1432,7 @@ func connectValidateUnaryResponseContentType(
 		)
 	}
 	// Normal responses must have valid content-type that indicates same codec as the request.
-	if !strings.HasPrefix(responseContentType, connectUnaryContentTypePrefix) {
+	if !strings.HasPrefix(canonicalResponseContentType, connectUnaryContentTypePrefix) {
 		// Doesn't even look like a Connect response? Use code "unknown".
 		return errorf(
 			CodeUnknown,
@@ -1437,31 +1441,24 @@ func connectValidateUnaryResponseContentType(
 			connectUnaryContentTypePrefix+requestCodecName,
 		)
 	}
-	responseCodecName := connectCodecForContentType(
-		StreamTypeUnary,
-		responseContentType,
-	)
-	if responseCodecName == requestCodecName {
-		return nil
-	}
-	// HACK: We likely want a better way to handle the optional "charset" parameter
-	//       for application/json, instead of hard-coding. But this suffices for now.
-	if (responseCodecName == codecNameJSON && requestCodecName == codecNameJSONCharsetUTF8) ||
-		(responseCodecName == codecNameJSONCharsetUTF8 && requestCodecName == codecNameJSON) {
-		// Both are JSON
+	// Canonicalizing the request side too lets a "json; charset=utf-8" codec
+	// match a bare application/json response, and vice versa.
+	requestContentType := connectContentTypeForCodecName(StreamTypeUnary, requestCodecName)
+	if canonicalResponseContentType == canonicalizeContentType(requestContentType) {
 		return nil
 	}
 	return errorf(
 		CodeInternal,
 		"invalid content-type: %q; expecting %q",
 		responseContentType,
-		connectUnaryContentTypePrefix+requestCodecName,
+		requestContentType,
 	)
 }
 
 func connectValidateStreamResponseContentType(requestCodecName string, streamType StreamType, responseContentType string) *Error {
+	canonicalResponseContentType := canonicalizeContentType(responseContentType)
 	// Responses must have valid content-type that indicates same codec as the request.
-	if !strings.HasPrefix(responseContentType, connectStreamingContentTypePrefix) {
+	if !strings.HasPrefix(canonicalResponseContentType, connectStreamingContentTypePrefix) {
 		// Doesn't even look like a Connect response? Use code "unknown".
 		return errorf(
 			CodeUnknown,
@@ -1470,11 +1467,8 @@ func connectValidateStreamResponseContentType(requestCodecName string, streamTyp
 			connectStreamingContentTypePrefix+requestCodecName,
 		)
 	}
-	responseCodecName := connectCodecForContentType(
-		streamType,
-		responseContentType,
-	)
-	if responseCodecName != requestCodecName {
+	requestContentType := connectContentTypeForCodecName(streamType, requestCodecName)
+	if canonicalResponseContentType != canonicalizeContentType(requestContentType) {
 		return errorf(
 			CodeInternal,
 			"invalid content-type: %q; expecting %q",

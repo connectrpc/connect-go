@@ -267,6 +267,16 @@ func sortedAcceptPostValue(handlers []protocolHandler) string {
 	return strings.Join(accept, ", ")
 }
 
+// addContentTypes adds the content type for codecName. Canonicalization
+// strips a utf-8 charset, so the "json; charset=utf-8" codec is advertised
+// under its full name too.
+func addContentTypes(contentTypes map[string]struct{}, prefix, codecName string) {
+	contentTypes[canonicalizeContentType(prefix+codecName)] = struct{}{}
+	if codecName == codecNameJSONCharsetUTF8 {
+		contentTypes[prefix+codecName] = struct{}{}
+	}
+}
+
 func sortedAllowMethodValue(handlers []protocolHandler) string {
 	methods := make(map[string]struct{})
 	for _, handler := range handlers {
@@ -383,19 +393,30 @@ func canonicalizeContentType(contentType string) string {
 }
 
 func canonicalizeContentTypeSlow(contentType string) string {
+	// A malformed Content-Type is returned unchanged so that it matches no
+	// protocol and is rejected.
 	base, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return contentType
 	}
-	// According to RFC 9110 Section 8.3.2, the charset parameter value should be treated as case-insensitive.
-	// mime.FormatMediaType canonicalizes parameter names, but not parameter values,
-	// because the case sensitivity of a parameter value depends on its semantics.
-	// Therefore, the charset parameter value should be canonicalized here.
-	// ref.) https://httpwg.org/specs/rfc9110.html#rfc.section.8.3.2
-	if charset, ok := params["charset"]; ok {
-		params["charset"] = strings.ToLower(charset)
+	// Parameters are ignored, except that JSON payloads must be UTF-8. A JSON
+	// charset other than utf-8 is kept so that it matches no codec. Charset
+	// values are case-insensitive (RFC 9110 Section 8.3.2).
+	charset, ok := params["charset"]
+	if !ok || !isJSONMediaType(base) {
+		return base
 	}
-	return mime.FormatMediaType(base, params)
+	charset = strings.ToLower(charset)
+	if charset == "utf-8" {
+		return base
+	}
+	return mime.FormatMediaType(base, map[string]string{"charset": charset})
+}
+
+// isJSONMediaType reports whether base names the JSON codec, either directly
+// (application/json) or as a structured syntax suffix (application/connect+json).
+func isJSONMediaType(base string) bool {
+	return base == connectUnaryContentTypeJSON || strings.HasSuffix(base, "+"+codecNameJSON)
 }
 
 func httpToCode(httpCode int) Code {
