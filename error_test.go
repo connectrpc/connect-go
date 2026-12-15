@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -161,6 +162,59 @@ func TestTypeNameForURL(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, typeNameForURL(testCase.url), testCase.typeName)
+		})
+	}
+}
+
+func TestWrapIfContextErrorClientDisconnected(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name     string
+		err      error
+		wantCode Code
+	}{
+		{
+			name:     "EPIPE",
+			err:      fmt.Errorf("write: %w", syscall.EPIPE),
+			wantCode: CodeCanceled,
+		},
+		{
+			name:     "ECONNRESET",
+			err:      fmt.Errorf("read: %w", syscall.ECONNRESET),
+			wantCode: CodeCanceled,
+		},
+		{
+			name:     "WSAECONNRESET",
+			err:      fmt.Errorf("wsarecv: %w", errWSAConnReset),
+			wantCode: CodeCanceled,
+		},
+		{
+			name:     "WSAECONNABORTED",
+			err:      fmt.Errorf("wsarecv: %w", errWSAConnAborted),
+			wantCode: CodeCanceled,
+		},
+		{
+			name:     "client disconnected",
+			err:      errors.New(clientDisconnectedMessage),
+			wantCode: CodeCanceled,
+		},
+		{
+			name:     "stream closed",
+			err:      errors.New(streamClosedMessage),
+			wantCode: CodeCanceled,
+		},
+		{
+			name:     "other",
+			err:      errors.New("boom"),
+			wantCode: CodeUnknown,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			err := wrapIfContextError(testCase.err)
+			assert.Equal(t, CodeOf(err), testCase.wantCode)
+			assert.ErrorIs(t, err, testCase.err)
 		})
 	}
 }
