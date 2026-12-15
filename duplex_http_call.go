@@ -254,12 +254,13 @@ func (d *duplexHTTPCall) Read(data []byte) (int, error) {
 	if err := d.ctx.Err(); err != nil {
 		return 0, wrapIfContextError(err)
 	}
-	n, err := d.response.Body.Read(data)
+	bytesRead, err := d.response.Body.Read(data)
 	if err != nil && !errors.Is(err, io.EOF) {
 		err = wrapIfContextDone(d.ctx, err)
 		err = wrapIfRSTError(d.ctx, err)
+		err = wrapIfClientTransportError(err)
 	}
-	return n, err
+	return bytesRead, err
 }
 
 func (d *duplexHTTPCall) CloseRead() error {
@@ -270,7 +271,8 @@ func (d *duplexHTTPCall) CloseRead() error {
 	}
 	err := response.Body.Close()
 	err = wrapIfContextDone(d.ctx, err)
-	return wrapIfRSTError(d.ctx, err)
+	err = wrapIfRSTError(d.ctx, err)
+	return wrapIfClientTransportError(err)
 }
 
 // ResponseStatusCode is the response's HTTP status code.
@@ -435,7 +437,33 @@ type writeSender struct {
 var _ messageSender = writeSender{}
 
 func (w writeSender) Send(payload messagePayload) (int64, error) {
-	return payload.WriteTo(w.writer)
+	written, err := payload.WriteTo(w.writer)
+	// The request context is cancelled from a different goroutine than the one
+	// failing the write, so a write can fail while ctx.Err() is still nil.
+	// https://github.com/golang/go/issues/52183
+	if err != nil && isClientDisconnected(err) {
+		err = NewError(CodeCanceled, err)
+	}
+	return written, err
+}
+
+// serverRequestBody wraps a handler's request body to map client disconnects
+// to CodeCanceled, as net/http may cancel the request context after the read
+// fails.
+type serverRequestBody struct {
+	request *http.Request
+}
+
+func (b serverRequestBody) Read(data []byte) (int, error) {
+	bytesRead, err := b.request.Body.Read(data)
+	if err != nil && isClientDisconnected(err) {
+		err = NewError(CodeCanceled, err)
+	}
+	return bytesRead, err
+}
+
+func (b serverRequestBody) Close() error {
+	return b.request.Body.Close()
 }
 
 // See: https://cs.opensource.google/go/go/+/refs/tags/go1.20.1:src/net/http/clone.go;l=22-33
