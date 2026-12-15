@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -165,6 +166,114 @@ func TestClientPeer(t *testing.T) {
 	t.Run("grpcweb", func(t *testing.T) {
 		t.Parallel()
 		run(t, http.MethodPost, connect.WithGRPCWeb())
+	})
+}
+
+func TestClientStreamCloseBeforeResponseHeaders(t *testing.T) {
+	t.Parallel()
+	// The handler never sends response headers. Closing the response must
+	// abort the call rather than wait for them, and unblock a pending Receive.
+	mux := http.NewServeMux()
+	mux.Handle(pingv1connect.NewPingServiceHandler(&pluggablePingServer{
+		sum: func(ctx context.Context, _ *connect.ClientStream[pingv1.SumRequest]) (*connect.Response[pingv1.SumResponse], error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		cumSum: func(ctx context.Context, _ *connect.BidiStream[pingv1.CumSumRequest, pingv1.CumSumResponse]) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}))
+	protocols := map[string][]connect.ClientOption{
+		connect.ProtocolConnect: nil,
+		connect.ProtocolGRPC:    {connect.WithGRPC()},
+		connect.ProtocolGRPCWeb: {connect.WithGRPCWeb()},
+	}
+	// assertCloseUnblocks runs receive in the background, then checks that
+	// closeResponse returns and unblocks it without the handler responding.
+	assertCloseUnblocks := func(t *testing.T, receive func() error, closeResponse func() error) {
+		t.Helper()
+		receiveDone := make(chan error, 1)
+		go func() {
+			receiveDone <- receive()
+		}()
+		// The handler and Receive are both waiting on each other.
+		synctest.Wait()
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- closeResponse()
+		}()
+		synctest.Wait()
+		select {
+		case <-closeDone:
+		default:
+			t.Error("close blocked waiting for response headers")
+		}
+		select {
+		case err := <-receiveDone:
+			assert.Equal(t, connect.CodeOf(err), connect.CodeCanceled)
+		default:
+			t.Error("close didn't unblock a pending Receive")
+		}
+	}
+	for name, opts := range protocols {
+		t.Run(name+"/client", func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				server := memhttptest.NewServer(t, mux)
+				client := pingv1connect.NewPingServiceClient(server.Client(), server.URL(), opts...)
+				conn, err := client.Sum(t.Context()).Conn()
+				assert.Nil(t, err)
+				assert.Nil(t, conn.Send(nil))
+				assertCloseUnblocks(t, func() error {
+					return conn.Receive(&pingv1.SumResponse{})
+				}, conn.CloseResponse)
+				assert.Nil(t, conn.CloseRequest())
+			})
+		})
+		t.Run(name+"/bidi", func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				server := memhttptest.NewServer(t, mux)
+				client := pingv1connect.NewPingServiceClient(server.Client(), server.URL(), opts...)
+				stream := client.CumSum(t.Context())
+				assert.Nil(t, stream.Send(nil))
+				assertCloseUnblocks(t, func() error {
+					_, err := stream.Receive()
+					return err
+				}, stream.CloseResponse)
+				assert.Nil(t, stream.CloseRequest())
+			})
+		})
+	}
+}
+
+func TestClientStreamCloseUnusedDoesNotDispatch(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		httpClient := httpClientFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return nil, errors.New("unexpected request")
+		})
+		client := pingv1connect.NewPingServiceClient(httpClient, "http://localhost")
+		stream := client.CumSum(t.Context())
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- stream.CloseResponse()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-closeDone:
+			assert.Nil(t, err)
+		default:
+			t.Error("CloseResponse blocked on a stream that was never sent")
+		}
+		// A later Send must fail rather than block on the unsent body.
+		err := stream.Send(&pingv1.CumSumRequest{Number: 1})
+		assert.ErrorIs(t, err, io.EOF)
+		assert.Nil(t, stream.CloseRequest())
+		assert.Equal(t, calls.Load(), 0)
 	})
 }
 
