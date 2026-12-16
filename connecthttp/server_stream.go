@@ -77,7 +77,7 @@ func (s *handlerStream) SendHeaders() error {
 
 func (s *handlerStream) Send(msg any) error {
 	s.flushHeader()
-	if s.unary {
+	if s.unary && s.info.Protocol == connect.ProtocolNameConnect {
 		s.flushTrailer()
 	}
 	return s.conn.Send(msg)

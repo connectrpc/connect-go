@@ -518,6 +518,41 @@ func TestInterceptorFuncAccessingHTTPMethod(t *testing.T) {
 	assert.Equal(t, int32(2), handlerChecker.count.Load())
 }
 
+func TestUnaryTrailerSetAfterHandler(t *testing.T) {
+	t.Parallel()
+	// A server interceptor sets a trailer after the unary handler has sent its
+	// response. Connect unary writes trailers as headers with the response, so
+	// only gRPC and gRPC-Web can still send it.
+	interceptor := func(next connect.ServerFunc) connect.ServerFunc {
+		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			err := next(ctx, spec, stream)
+			info, _ := connect.CallInfoForServerContext(ctx)
+			info.ResponseTrailer().Set("X-After", "after")
+			return err
+		}
+	}
+	mux := http.NewServeMux()
+	srv := connect.NewServer(interceptor)
+	pingv1connect.RegisterPingServiceHandler(srv, pingServer{})
+	connecthttp.Mount(mux, srv)
+	server := memhttptest.NewServer(t, mux)
+	for name, opt := range map[string]connecthttp.Option{
+		connect.ProtocolNameGRPC:    connecthttp.WithGRPC(),
+		connect.ProtocolNameGRPCWeb: connecthttp.WithGRPCWeb(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := pingv1connect.NewPingServiceClient(connect.NewClient(
+				connecthttp.NewTransport(server.Client(), server.URL(), opt),
+			))
+			ctx, info := connect.NewClientContext(t.Context())
+			_, err := client.Ping(ctx, &pingv1.PingRequest{Number: 1})
+			assert.Nil(t, err)
+			assert.Equal(t, info.ResponseTrailer().Get("X-After"), "after")
+		})
+	}
+}
+
 func TestHandlerErrorResponseNilInInterceptor(t *testing.T) {
 	t.Parallel()
 	handlerErr := connect.NewError(connect.CodeInternal, "handler error")
