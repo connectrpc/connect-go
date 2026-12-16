@@ -337,6 +337,141 @@ func TestServerStreamHeadersOnFirstMessage(t *testing.T) {
 	}
 }
 
+// headerReceiver is the optional ClientStream method under test.
+type headerReceiver interface {
+	ReceiveHeaders() error
+}
+
+// TestClientStreamReceiveHeaders verifies a client can wait for the response
+// headers before any message. The server sends headers and then waits for a
+// request message, so a client that needs the headers first would deadlock if
+// they only arrived with a response message.
+func TestClientStreamReceiveHeaders(t *testing.T) {
+	t.Parallel()
+	spec := connect.Spec{Procedure: "/test.Headers/Bidi", StreamType: connect.StreamTypeBidi}
+	server := connect.NewServer()
+	server.Register(connect.Method{Spec: spec, Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		info, _ := connect.CallInfoForServerContext(ctx)
+		info.ResponseHeader().Set("Greeting", "hello")
+		if err := stream.SendHeaders(); err != nil {
+			return err
+		}
+		var request pingv1.CumSumRequest
+		if err := stream.Receive(&request); err != nil {
+			return err
+		}
+		return stream.Send(&pingv1.CumSumResponse{Sum: request.GetNumber()})
+	}})
+	client := connect.NewClient(connectinprocess.New(server))
+
+	ctx, info := connect.NewClientContext(t.Context())
+	stream, err := client.CallClientStream(ctx, spec)
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	defer stream.Close()
+	receiver, ok := stream.(headerReceiver)
+	if !ok {
+		t.Fatalf("%T does not implement ReceiveHeaders", stream)
+	}
+	// The first ReceiveHeaders opens the stream.
+	for range 2 { // ReceiveHeaders is idempotent.
+		if err := receiver.ReceiveHeaders(); err != nil {
+			t.Fatalf("ReceiveHeaders: %v", err)
+		}
+		if got := info.ResponseHeader().Get("Greeting"); got != "hello" {
+			t.Errorf("Greeting header = %q, want %q", got, "hello")
+		}
+	}
+	if err := stream.Send(&pingv1.CumSumRequest{Number: 42}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var response pingv1.CumSumResponse
+	if err := stream.Receive(&response); err != nil {
+		t.Fatalf("Receive: %v", err)
+	}
+	if got := response.GetSum(); got != 42 {
+		t.Errorf("Sum = %d, want 42", got)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("CloseSend: %v", err)
+	}
+	assertEndOfStream(t, stream.Receive(&response), "final Receive")
+}
+
+// TestClientStreamReceiveHeadersServerEnds verifies ReceiveHeaders returns
+// io.EOF once the server ends the RPC without sending headers first, leaving
+// the error for Receive.
+func TestClientStreamReceiveHeadersServerEnds(t *testing.T) {
+	t.Parallel()
+	spec := connect.Spec{Procedure: "/test.Headers/Fail", StreamType: connect.StreamTypeBidi}
+	server := connect.NewServer()
+	server.Register(connect.Method{Spec: spec, Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+		return connect.NewError(connect.CodeResourceExhausted, "busy")
+	}})
+	client := connect.NewClient(connectinprocess.New(server))
+	stream, err := client.CallClientStream(t.Context(), spec)
+	if err != nil {
+		t.Fatalf("CallClientStream: %v", err)
+	}
+	defer stream.Close()
+	receiver, ok := stream.(headerReceiver)
+	if !ok {
+		t.Fatalf("%T does not implement ReceiveHeaders", stream)
+	}
+	if err := stream.SendHeaders(); err != nil {
+		t.Fatalf("SendHeaders: %v", err)
+	}
+	assertEndOfStream(t, receiver.ReceiveHeaders(), "ReceiveHeaders")
+	if err := stream.Receive(&pingv1.CumSumResponse{}); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("Receive = %v, want %v", err, connect.CodeResourceExhausted)
+	}
+}
+
+// TestClientStreamReceiveHeadersClose verifies Close unblocks a client waiting
+// for headers the server never sends.
+func TestClientStreamReceiveHeadersClose(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		spec := connect.Spec{Procedure: "/test.Headers/Hang", StreamType: connect.StreamTypeBidi}
+		// The handler outlives Close, so it can't end the RPC (and flush
+		// headers) before ReceiveHeaders observes the cancellation.
+		release := make(chan struct{})
+		defer close(release)
+		server := connect.NewServer()
+		server.Register(connect.Method{Spec: spec, Handler: func(context.Context, connect.Spec, connect.ServerStream) error {
+			<-release
+			return nil
+		}})
+		client := connect.NewClient(connectinprocess.New(server))
+		stream, err := client.CallClientStream(t.Context(), spec)
+		if err != nil {
+			t.Fatalf("CallClientStream: %v", err)
+		}
+		receiver, ok := stream.(headerReceiver)
+		if !ok {
+			t.Fatalf("%T does not implement ReceiveHeaders", stream)
+		}
+		if err := stream.SendHeaders(); err != nil {
+			t.Fatalf("SendHeaders: %v", err)
+		}
+		received := make(chan error, 1)
+		go func() {
+			received <- receiver.ReceiveHeaders()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-received:
+			t.Fatalf("ReceiveHeaders returned %v before the server sent headers", err)
+		default:
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		assertEndOfStream(t, <-received, "ReceiveHeaders after Close")
+	})
+}
+
 // TestStreamCloseSendEOFsSubsequentSend verifies Send after CloseSend returns
 // io.EOF while Receive still works.
 func TestStreamCloseSendEOFsSubsequentSend(t *testing.T) {

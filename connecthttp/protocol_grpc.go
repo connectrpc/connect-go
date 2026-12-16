@@ -438,6 +438,18 @@ func (cc *grpcClientConn) onResponseReceive(fn func(*http.Response)) {
 	cc.duplexCall.onResponseReceive = fn
 }
 
+func (cc *grpcClientConn) awaitResponseHeader() error {
+	if err := cc.duplexCall.awaitResponseHeader(); err != nil {
+		return err
+	}
+	// In a trailers-only response, the headers hold the status. The call ended
+	// before the server sent any headers.
+	if getHeaderCanonical(cc.responseHeader, grpcHeaderStatus) != "" {
+		return io.EOF
+	}
+	return nil
+}
+
 func (cc *grpcClientConn) validateResponse(response *http.Response) *connect.Error {
 	if err := grpcValidateResponse(
 		response,
