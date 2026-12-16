@@ -82,6 +82,7 @@ import (
 
 const (
 	contextPackage   = protogen.GoImportPath("context")
+	errorsPackage    = protogen.GoImportPath("errors")
 	syncPackage      = protogen.GoImportPath("sync")
 	connectPackage   = protogen.GoImportPath("connectrpc.com/connect")
 	connectV2Package = protogen.GoImportPath("connectrpc.com/connect/v2")
@@ -421,16 +422,21 @@ func generatePerRPCClientStreams(g *protogen.GeneratedFile, service *protogen.Se
 			g.P()
 		}
 		if card == connect.StreamTypeClient {
-			wrapComments(g, "CloseAndReceive closes the request side of the stream and returns the single response message. It reads the stream to completion to release its resources.")
-			g.P("func (s ", typeName, ") CloseAndReceive() (*", out, ", error) {")
+			wrapComments(g, "CloseAndReceive closes the request side of the stream and returns the single response message. It closes the stream before returning.")
+			g.P("func (s ", typeName, ") CloseAndReceive() (res *", out, ", err error) {")
+			g.P("defer func() {")
+			g.P("if closeErr := s.stream.Close(); closeErr != nil && !", errorsPackage.Ident("Is"), "(err, closeErr) {")
+			g.P("res, err = nil, ", errorsPackage.Ident("Join"), "(err, closeErr)")
+			g.P("}")
+			g.P("}()")
 			g.P("if err := s.stream.CloseSend(); err != nil {")
 			g.P("return nil, err")
 			g.P("}")
-			g.P("var res ", out)
-			g.P("if err := s.stream.Receive(&res); err != nil {")
+			g.P("var msg ", out)
+			g.P("if err := s.stream.Receive(&msg); err != nil {")
 			g.P("return nil, err")
 			g.P("}")
-			g.P("return &res, nil")
+			g.P("return &msg, nil")
 			g.P("}")
 			g.P()
 		} else {

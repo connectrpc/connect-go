@@ -390,6 +390,56 @@ func TestEmptyUnaryInterceptorFunc(t *testing.T) {
 	assert.Nil(t, countUpStream.Close())
 }
 
+func TestCloseAndReceiveClosesStream(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	srv := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(srv, pingServer{})
+	connecthttp.Mount(mux, srv)
+	server := memhttptest.NewServer(t, mux)
+	newClient := func(closeErr error, closes *atomic.Int32) pingv1connect.PingServiceClient {
+		countCloses := func(next connect.ClientFunc) connect.ClientFunc {
+			return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+				stream, err := next(ctx, spec)
+				if err != nil {
+					return nil, err
+				}
+				return &clientStreamInspector{ClientStream: stream, inspect: func() error {
+					closes.Add(1)
+					return closeErr
+				}}, nil
+			}
+		}
+		return pingv1connect.NewPingServiceClient(connect.NewClient(
+			connecthttp.NewTransport(server.Client(), server.URL()),
+			countCloses,
+		))
+	}
+	t.Run("ok", func(t *testing.T) {
+		t.Parallel()
+		var closes atomic.Int32
+		stream, err := newClient(nil, &closes).Sum(t.Context())
+		assert.Nil(t, err)
+		assert.Nil(t, stream.Send(&pingv1.SumRequest{Number: 1}))
+		resp, err := stream.CloseAndReceive()
+		assert.Nil(t, err)
+		assert.Equal(t, resp.GetSum(), 1)
+		assert.Equal(t, closes.Load(), 1)
+	})
+	t.Run("close_error", func(t *testing.T) {
+		t.Parallel()
+		var closes atomic.Int32
+		closeErr := errors.New("close failed")
+		stream, err := newClient(closeErr, &closes).Sum(t.Context())
+		assert.Nil(t, err)
+		assert.Nil(t, stream.Send(&pingv1.SumRequest{Number: 1}))
+		resp, err := stream.CloseAndReceive()
+		assert.ErrorIs(t, err, closeErr)
+		assert.Nil(t, resp)
+		assert.Equal(t, closes.Load(), 1)
+	})
+}
+
 func TestReusedCallInfoResetsTransportFields(t *testing.T) {
 	t.Parallel()
 	mux := http.NewServeMux()

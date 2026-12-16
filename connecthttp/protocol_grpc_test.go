@@ -46,7 +46,6 @@ func TestGRPCHandlerSender(t *testing.T) {
 			strings.NewReader(""),
 		)
 		conn := &grpcHandlerConn{
-			spec:     connect.Spec{},
 			web:      web,
 			protobuf: protobufCodec,
 			marshaler: grpcMarshaler{

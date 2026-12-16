@@ -58,6 +58,8 @@ func NewServer(handler http.Handler, opts ...Option) *Server {
 			Handler:           handler,
 			Protocols:         protocols,
 			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       cfg.ReadTimeout,
+			WriteTimeout:      cfg.WriteTimeout,
 		},
 		listener:       listener,
 		url:            "http://" + listener.Addr().String(),

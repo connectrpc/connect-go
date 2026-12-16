@@ -124,21 +124,11 @@ func (*connectHandler) SetTimeout(request *http.Request) (context.Context, conte
 		// no key
 		return request.Context(), nil, nil
 	}
-	if len(timeout) > 10 {
-		return nil, nil, connect.Errorf(connect.CodeInvalidArgument, "parse timeout: %q has >10 digits", timeout)
+	duration, err := connectParseTimeout(timeout)
+	if err != nil {
+		return nil, nil, err
 	}
-	// Ten digits overflow a 32-bit int, so accumulate in an int64.
-	var millis int64
-	for _, v := range timeout {
-		if v < '0' || v > '9' {
-			return nil, nil, connect.Errorf(connect.CodeInvalidArgument, "parse timeout: %q has non-digit characters", timeout)
-		}
-		millis = millis*10 + int64(v-'0')
-	}
-	ctx, cancel := context.WithTimeout(
-		request.Context(),
-		time.Duration(millis)*time.Millisecond,
-	)
+	ctx, cancel := context.WithTimeout(request.Context(), duration)
 	return ctx, cancel, nil
 }
 
@@ -249,20 +239,16 @@ func (h *connectHandler) NewConn(
 
 	var sendStats, receiveStats *connect.MessageStats
 	if info != nil {
+		info.PeerAddr = request.RemoteAddr
+		info.Protocol = connect.ProtocolNameConnect
 		info.Codec = codecName
 		info.RequestEncoding = requestCompression
 		info.ResponseEncoding = responseCompression
 		sendStats, receiveStats = &info.SendStats, &info.ReceiveStats
 	}
 	var conn handlerConnCloser
-	peer := peer{
-		Addr:     request.RemoteAddr,
-		Protocol: connect.ProtocolNameConnect,
-	}
 	if h.spec.StreamType == connect.StreamTypeUnary {
 		conn = &connectUnaryHandlerConn{
-			spec:           h.spec,
-			peer:           peer,
 			request:        request,
 			responseWriter: responseWriter,
 			marshaler: connectUnaryMarshaler{
@@ -288,8 +274,6 @@ func (h *connectHandler) NewConn(
 		}
 	} else {
 		conn = &connectStreamingHandlerConn{
-			spec:           h.spec,
-			peer:           peer,
 			request:        request,
 			responseWriter: responseWriter,
 			marshaler: connectStreamingMarshaler{
@@ -696,21 +680,11 @@ func (cc *connectStreamingClientConn) validateResponse(response *http.Response) 
 }
 
 type connectUnaryHandlerConn struct {
-	spec            connect.Spec
-	peer            peer
 	request         *http.Request
 	responseWriter  http.ResponseWriter
 	marshaler       connectUnaryMarshaler
 	unmarshaler     connectUnaryUnmarshaler
 	responseTrailer http.Header
-}
-
-func (hc *connectUnaryHandlerConn) Spec() connect.Spec {
-	return hc.spec
-}
-
-func (hc *connectUnaryHandlerConn) Peer() peer {
-	return hc.peer
 }
 
 func (hc *connectUnaryHandlerConn) Receive(msg any) error {
@@ -778,10 +752,6 @@ func (hc *connectUnaryHandlerConn) Close(err error) error {
 	return hc.request.Body.Close()
 }
 
-func (hc *connectUnaryHandlerConn) getHTTPMethod() string {
-	return hc.request.Method
-}
-
 func (hc *connectUnaryHandlerConn) mergeResponseHeader() {
 	header := hc.responseWriter.Header()
 	if hc.request.Method == http.MethodGet {
@@ -796,21 +766,11 @@ func (hc *connectUnaryHandlerConn) mergeResponseHeader() {
 }
 
 type connectStreamingHandlerConn struct {
-	spec            connect.Spec
-	peer            peer
 	request         *http.Request
 	responseWriter  http.ResponseWriter
 	marshaler       connectStreamingMarshaler
 	unmarshaler     connectStreamingUnmarshaler
 	responseTrailer http.Header
-}
-
-func (hc *connectStreamingHandlerConn) Spec() connect.Spec {
-	return hc.spec
-}
-
-func (hc *connectStreamingHandlerConn) Peer() peer {
-	return hc.peer
 }
 
 func (hc *connectStreamingHandlerConn) Receive(msg any) error {
@@ -868,7 +828,7 @@ type connectStreamingMarshaler struct {
 }
 
 func (m *connectStreamingMarshaler) MarshalEndStream(err error, trailer http.Header) *connect.Error {
-	end := &connectEndStreamMessage{Trailer: trailer}
+	end := &connectEndStreamMessage{Trailer: connectValidTrailer(trailer)}
 	if err != nil {
 		end.Error = newConnectWireError(err)
 	}
@@ -925,6 +885,9 @@ func (u *connectStreamingUnmarshaler) Unmarshal(message any) *connect.Error {
 		return connect.Errorf(connect.CodeInternal, "unmarshal end stream message: %s", err).WithCause(err)
 	}
 	for name, value := range end.Trailer {
+		if err := connectValidateTrailer(name, value); err != nil {
+			return err
+		}
 		canonical := http.CanonicalHeaderKey(name)
 		if name != canonical {
 			delHeaderCanonical(end.Trailer, name)
@@ -1345,6 +1308,23 @@ func connectCodeToHTTP(code connect.Code) int {
 	}
 }
 
+// connectParseTimeout parses a Connect timeout, a number of milliseconds
+// with at most ten digits.
+func connectParseTimeout(timeout string) (time.Duration, error) {
+	if len(timeout) > 10 {
+		return 0, connect.Errorf(connect.CodeInvalidArgument, "parse timeout: %q has >10 digits", timeout)
+	}
+	// Ten digits overflow a 32-bit int, so accumulate in an int64.
+	var millis int64
+	for _, v := range timeout {
+		if v < '0' || v > '9' {
+			return 0, connect.Errorf(connect.CodeInvalidArgument, "parse timeout: %q has non-digit characters", timeout)
+		}
+		millis = millis*10 + int64(v-'0')
+	}
+	return time.Duration(millis) * time.Millisecond, nil
+}
+
 // connectEncodeTimeout encodes timeout as a positive number of milliseconds.
 // Returns an empty string for timeouts over the protocol's ten-digit limit.
 func connectEncodeTimeout(timeout time.Duration) string {
@@ -1483,4 +1463,54 @@ func connectCheckProtocolVersion(request *http.Request, query url.Values, requir
 		return connect.Errorf(connect.CodeInvalidArgument, "unsupported method: %q", request.Method)
 	}
 	return nil
+}
+
+// connectValidTrailer drops the trailers a client rejects. A net/http server
+// drops invalid fields on HTTP/2 and invalid names on HTTP/1.
+func connectValidTrailer(trailer http.Header) http.Header {
+	var valid http.Header
+	for key, values := range trailer {
+		if connectValidateTrailer(key, values) == nil {
+			continue
+		}
+		if valid == nil {
+			valid = trailer.Clone()
+		}
+		delete(valid, key)
+		if !isHTTPToken(key) {
+			continue
+		}
+		for _, value := range values {
+			if isHTTPHeaderValue(value) {
+				valid[key] = append(valid[key], value)
+			}
+		}
+	}
+	if valid == nil {
+		return trailer
+	}
+	return valid
+}
+
+func connectValidateTrailer(key string, values []string) *connect.Error {
+	if !isHTTPToken(key) {
+		return connect.Errorf(connect.CodeInternal, "protocol error: end of stream trailer %q is not a valid header name", key)
+	}
+	for _, value := range values {
+		if !isHTTPHeaderValue(value) {
+			return connect.Errorf(connect.CodeInternal, "protocol error: end of stream trailer value for %q is not a valid header value", key)
+		}
+	}
+	return nil
+}
+
+// isHTTPHeaderValue follows net/http, which allows obs-text but no controls
+// other than tab.
+func isHTTPHeaderValue(value string) bool {
+	for i := range len(value) {
+		if char := value[i]; (char < ' ' && char != '\t') || char == 0x7f {
+			return false
+		}
+	}
+	return true
 }

@@ -98,16 +98,7 @@ func (s *connectUnaryClientStream) Receive(dst any) error {
 // receiveUnaryResponse reads the single response message, mapping a cardinality
 // violation to CodeUnimplemented, then syncs trailers and closes the response.
 func receiveUnaryResponse(conn streamingClientConn, dst any, info *connect.CallInfo) error {
-	err := toRemoteError(conn.Receive(dst))
-	if err == nil {
-		if drainErr := toRemoteError(conn.Receive(dst)); drainErr == nil {
-			err = connect.Errorf(connect.CodeUnimplemented, "unary stream has multiple messages")
-		} else if !errors.Is(drainErr, io.EOF) {
-			err = drainErr
-		}
-	} else if errors.Is(err, io.EOF) {
-		err = connect.Errorf(connect.CodeUnimplemented, "unary stream has zero messages")
-	}
+	err := toRemoteError(receiveExactlyOne(conn.Receive, dst, "stream"))
 	if info != nil {
 		fromHTTPHeader(info.ResponseHeader(), conn.ResponseHeader())
 		fromHTTPHeader(info.ResponseTrailer(), conn.ResponseTrailer())
@@ -169,15 +160,15 @@ func (s *connectStreamingClientStream) Receive(dst any) error {
 	if s.rxErr != nil {
 		return s.rxErr
 	}
-	if s.streamType == connect.StreamTypeClient {
+	err := s.startRequest()
+	if err == nil && s.streamType == connect.StreamTypeClient {
 		s.rxErr = io.EOF
-		err := receiveUnaryResponse(s.conn, dst, s.info)
+		err = receiveUnaryResponse(s.conn, dst, s.info)
 		if err != nil {
 			s.rxErr = err
 		}
 		return err
 	}
-	err := s.startRequest()
 	if err == nil {
 		err = toRemoteError(s.conn.Receive(dst))
 	}
