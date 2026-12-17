@@ -5622,14 +5622,14 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 				connecthttp.WithCodecs(eofCodec{BinaryCodec: connectproto.NewBinaryCodec()}),
 			))
 			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
-			assertClientError(t, err, connect.CodeInvalidArgument, "Ping")
+			assertClientError(t, err, connect.CodeInternal, "Ping")
 			stream, err := client.CountUp(t.Context(), &pingv1.CountUpRequest{Number: 1})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer stream.Close()
 			_, err = stream.Receive()
-			assertClientError(t, err, connect.CodeInvalidArgument, "CountUp Receive")
+			assertClientError(t, err, connect.CodeInternal, "CountUp Receive")
 		})
 		if isGRPC {
 			// The gRPC protocols decode error details with the client's
@@ -5676,7 +5676,7 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 				connecthttp.WithCompressors(eofCompressor{Compressor: connectgzip.New(), fail: failDecompress}),
 			))
 			_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
-			assertClientError(t, err, connect.CodeInvalidArgument, "Ping")
+			assertClientError(t, err, connect.CodeInternal, "Ping")
 		})
 		for _, coded := range []bool{false, true} {
 			t.Run("client_decompress_read"+codedSuffix(coded), func(t *testing.T) {
@@ -5685,7 +5685,7 @@ func TestMisbehavingCodecEOF(t *testing.T) {
 					connecthttp.WithCompressors(eofCompressor{Compressor: connectgzip.New(), fail: failRead, coded: coded}),
 				))
 				_, err := client.Ping(t.Context(), &pingv1.PingRequest{Number: 1})
-				assertClientError(t, err, connect.CodeInvalidArgument, "Ping")
+				assertClientError(t, err, connect.CodeInternal, "Ping")
 			})
 		}
 		t.Run("client_compress", func(t *testing.T) {

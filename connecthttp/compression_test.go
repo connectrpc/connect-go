@@ -94,7 +94,7 @@ func TestDecompressBoundsOversizedRead(t *testing.T) {
 	const readMaxBytes = 1024
 	bomb := &countingReader{reader: io.LimitReader(zeroReader{}, 64<<20)}
 	pool := newCompressionPool(stubDecompressor{bomb})
-	err := pool.Decompress(&bytes.Buffer{}, &bytes.Buffer{}, readMaxBytes)
+	err := pool.Decompress(&bytes.Buffer{}, &bytes.Buffer{}, readMaxBytes, connect.CodeInternal)
 	assert.Equal(t, connect.CodeOf(err), connect.CodeResourceExhausted)
 	assert.True(t, bomb.n <= readMaxBytes+1, assert.Sprintf("read %d decompressed bytes", bomb.n))
 }

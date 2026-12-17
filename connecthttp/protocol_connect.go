@@ -269,6 +269,7 @@ func (h *connectHandler) NewConn(
 				compressionPool: h.CompressionPools.Get(requestCompression),
 				readMaxBytes:    h.ReadMaxBytes,
 				stats:           receiveStats,
+				request:         true,
 			},
 			responseTrailer: make(http.Header),
 		}
@@ -295,6 +296,7 @@ func (h *connectHandler) NewConn(
 					compressionPool: h.CompressionPools.Get(requestCompression),
 					readMaxBytes:    h.ReadMaxBytes,
 					stats:           receiveStats,
+					request:         true,
 				},
 			},
 			responseTrailer: make(http.Header),
@@ -1105,6 +1107,7 @@ type connectUnaryUnmarshaler struct {
 	alreadyRead     bool
 	readMaxBytes    int
 	stats           *connect.MessageStats
+	request         bool // reads requests: see malformedMessageCode
 }
 
 func (u *connectUnaryUnmarshaler) Unmarshal(message any) *connect.Error {
@@ -1141,14 +1144,19 @@ func (u *connectUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func(cont
 		compressedSize = data.Len()
 		decompressed := bufferpool.Get()
 		defer bufferpool.Put(decompressed)
-		if err := u.compressionPool.Decompress(decompressed, data, int64(u.readMaxBytes)); err != nil {
+		if err := u.compressionPool.Decompress(
+			decompressed,
+			data,
+			int64(u.readMaxBytes),
+			malformedMessageCode(u.request),
+		); err != nil {
 			return err
 		}
 		data = decompressed
 	}
 	size := data.Len() // before unmarshal drains the buffer
 	if err := unmarshal(u.ctx, data, message); err != nil {
-		return codecError(connect.CodeInvalidArgument, "unmarshal message", err)
+		return codecError(malformedMessageCode(u.request), "unmarshal message", err)
 	}
 	if u.stats != nil {
 		*u.stats = connect.MessageStats{Size: size, CompressedSize: compressedSize}

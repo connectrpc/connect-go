@@ -37,10 +37,17 @@ func newCompressionPool(compressor connect.Compressor) *compressionPool {
 	}
 }
 
-func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readMaxBytes int64) *connect.Error {
+// Decompress decompresses src into dst. malformedCode is the code for data
+// that doesn't decompress.
+func (c *compressionPool) Decompress(
+	dst *bytes.Buffer,
+	src *bytes.Buffer,
+	readMaxBytes int64,
+	malformedCode connect.Code,
+) *connect.Error {
 	decompressor, err := c.compressor.Decompress(src)
 	if err != nil {
-		return codecError(connect.CodeInvalidArgument, "get decompressor", err)
+		return codecError(malformedCode, "get decompressor", err)
 	}
 	defer decompressor.Close()
 	reader := io.Reader(decompressor)
@@ -54,7 +61,7 @@ func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readM
 		if connectErr, ok := asError(err); ok && !errors.Is(connectErr, io.EOF) {
 			return connectErr
 		}
-		return codecError(connect.CodeInvalidArgument, "decompress", err)
+		return codecError(malformedCode, "decompress", err)
 	}
 	if readMaxBytes > 0 && bytesRead > readMaxBytes {
 		return connect.Errorf(connect.CodeResourceExhausted, "message is larger than configured max %d", readMaxBytes)

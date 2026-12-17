@@ -222,6 +222,7 @@ func (g *grpcHandler) NewConn(
 				compressionPool: g.CompressionPools.Get(requestCompression),
 				readMaxBytes:    g.ReadMaxBytes,
 				stats:           receiveStats,
+				request:         true,
 			},
 			web: g.web,
 		},
