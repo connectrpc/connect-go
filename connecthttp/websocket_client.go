@@ -15,6 +15,7 @@
 package connecthttp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -129,6 +130,7 @@ func newWebSocketClientStream(
 	stream.counter.setReadLimit(-1)
 	stream.body.counter = &stream.counter
 	clientInfo.websocketBody = &stream.body
+	info.SetAwaitResponseHeader(stream.awaitResponseHeader)
 	return stream
 }
 
@@ -196,18 +198,54 @@ func (s *websocketClientStream) Receive(msg any) error {
 		err = s.receive(msg)
 	}
 	if err != nil {
-		closeCode := websocketStatusClientError
-		switch {
-		case errors.Is(err, errWebSocketCompressedTooBig):
-			closeCode = websocket.StatusMessageTooBig
-		case errors.Is(err, errWebSocketInvalidUTF8):
-			closeCode = websocket.StatusInvalidFramePayloadData
-		}
-		err = toRemoteError(err)
-		s.receiveErr = err
-		s.release(closeCode, websocketCloseReason(err.Error()))
+		err = s.endReceive(err)
 	}
 	return err
+}
+
+// endReceive ends the receive side with err, which Receive then keeps
+// returning, and releases the connection with a close code that matches err.
+func (s *websocketClientStream) endReceive(err error) error {
+	closeCode := websocketStatusClientError
+	switch {
+	case errors.Is(err, errWebSocketCompressedTooBig):
+		closeCode = websocket.StatusMessageTooBig
+	case errors.Is(err, errWebSocketInvalidUTF8):
+		closeCode = websocket.StatusInvalidFramePayloadData
+	}
+	err = toRemoteError(err)
+	s.receiveErr = err
+	s.release(closeCode, websocketCloseReason(err.Error()))
+	return err
+}
+
+// awaitResponseHeader implements [connect.CallInfo.AwaitResponseHeader]. The
+// response headers arrive in the leading metadata, which is always the first
+// message from the server.
+func (s *websocketClientStream) awaitResponseHeader() error {
+	if s.receivedHeader {
+		return nil
+	}
+	if s.receiveErr != nil {
+		return io.EOF
+	}
+	if _, err := s.dial(); err != nil {
+		return io.EOF // Receive reports the dial error.
+	}
+	buffer := bufferpool.Get()
+	defer bufferpool.Put(buffer)
+	marker, err := s.readMessage(buffer)
+	if err == nil && marker != websocketMarkerLeadingMetadata {
+		err = newWebSocketProtocolError("first message is %c, expected M", marker)
+	}
+	if err == nil {
+		err = s.receiveHeader(buffer.Bytes())
+	}
+	if err != nil {
+		_ = s.endReceive(err)
+		return io.EOF // Receive reports err.
+	}
+	return nil
 }
 
 func (s *websocketClientStream) Close() error {
@@ -319,21 +357,12 @@ func (s *websocketClientStream) dialError(response *http.Response, err error) er
 
 // receive runs after a successful dial.
 func (s *websocketClientStream) receive(msg any) error {
-	conn, _ := s.dial()
 	buffer := bufferpool.Get()
 	defer bufferpool.Put(buffer)
 	for {
-		buffer.Reset()
-		messageType, err := websocketReadMessage(s.ioCtx, conn, &s.counter, buffer)
+		marker, err := s.readMessage(buffer)
 		if err != nil {
-			return s.readError(err)
-		}
-		if err := s.ctx.Err(); err != nil {
-			return wrapIfContextError(err)
-		}
-		marker, parseErr := websocketParseMarker(messageType, buffer, s.config.codec.Name())
-		if parseErr != nil {
-			return parseErr
+			return err
 		}
 		if !s.receivedHeader && marker != websocketMarkerLeadingMetadata {
 			return newWebSocketProtocolError("first message is %c, expected M", marker)
@@ -343,12 +372,9 @@ func (s *websocketClientStream) receive(msg any) error {
 			if s.receivedHeader {
 				return newWebSocketProtocolError("second M message")
 			}
-			s.receivedHeader = true
-			header, _, decodeErr := websocketDecodeMetadata(buffer.Bytes(), false)
-			if decodeErr != nil {
-				return decodeErr
+			if err := s.receiveHeader(buffer.Bytes()); err != nil {
+				return err
 			}
-			fromHTTPHeader(s.info.ResponseHeader(), header)
 		case websocketMarkerBody:
 			s.info.ReceiveStats = connect.MessageStats{Size: buffer.Len()}
 			if err := s.config.codec.UnmarshalRead(s.ctx, buffer, msg); err != nil {
@@ -361,6 +387,37 @@ func (s *websocketClientStream) receive(msg any) error {
 			return newWebSocketProtocolError("unexpected %c message from server", marker)
 		}
 	}
+}
+
+// readMessage reads the next message into buffer and returns its marker. It
+// runs after a successful dial.
+func (s *websocketClientStream) readMessage(buffer *bytes.Buffer) (byte, error) {
+	conn, _ := s.dial()
+	buffer.Reset()
+	messageType, err := websocketReadMessage(s.ioCtx, conn, &s.counter, buffer)
+	if err != nil {
+		return 0, s.readError(err)
+	}
+	if err := s.ctx.Err(); err != nil {
+		return 0, wrapIfContextError(err)
+	}
+	marker, parseErr := websocketParseMarker(messageType, buffer, s.config.codec.Name())
+	if parseErr != nil {
+		return 0, parseErr
+	}
+	return marker, nil
+}
+
+// receiveHeader decodes the leading metadata and copies it to the response
+// headers.
+func (s *websocketClientStream) receiveHeader(payload []byte) error {
+	header, _, decodeErr := websocketDecodeMetadata(payload, false)
+	if decodeErr != nil {
+		return decodeErr
+	}
+	fromHTTPHeader(s.info.ResponseHeader(), header)
+	s.receivedHeader = true
+	return nil
 }
 
 func (s *websocketClientStream) receiveEnd(payload []byte) error {

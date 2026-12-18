@@ -3148,6 +3148,290 @@ func TestBidiStreamReceiveFirst(t *testing.T) {
 	}
 }
 
+func TestAwaitResponseHeader(t *testing.T) {
+	t.Parallel()
+	cumSumSpec := connect.Spec{
+		StreamType: connect.StreamTypeBidi,
+		Procedure:  pingv1connect.PingServiceCumSumProcedure,
+	}
+	// newTransport uses an HTTP/1.1 client if http1 is true, as WebSocket
+	// requires.
+	newTransport := func(t *testing.T, pingServer pingv1connect.PingServiceHandler, http1 bool, opts ...connecthttp.Option) connect.Transport {
+		t.Helper()
+		mux := http.NewServeMux()
+		srv := connect.NewServer()
+		pingv1connect.RegisterPingServiceHandler(srv, pingServer)
+		connecthttp.Mount(mux, srv, connecthttp.WithWebSocket())
+		server := memhttptest.NewServer(t, mux)
+		httpClient := server.Client()
+		if http1 {
+			httpClient = &http.Client{Transport: server.TransportHTTP1()}
+		}
+		return connecthttp.NewTransport(httpClient, server.URL(), opts...)
+	}
+	openStream := func(t *testing.T, ctx context.Context, transport connect.Transport, spec connect.Spec) (connect.ClientStream, *connect.CallInfo) {
+		t.Helper()
+		ctx, info := connect.NewClientContext(ctx)
+		stream, err := transport.NewClientStream(ctx, spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		return stream, info
+	}
+	// assertErrorResponseHeaders checks AwaitResponseHeader for an RPC that the
+	// server fails before it sends a message. headersSent reports whether the
+	// protocol sends response headers before the error. If it does,
+	// AwaitResponseHeader returns nil. If not, the error ends the RPC, and
+	// AwaitResponseHeader returns io.EOF.
+	assertErrorResponseHeaders := func(t *testing.T, err error, headersSent bool) {
+		t.Helper()
+		if headersSent {
+			assert.Nil(t, err)
+		} else {
+			assertEndOfStream(t, err, "AwaitResponseHeader")
+		}
+	}
+	// The *ErrorHeaders arguments report whether the protocol sends headers
+	// before a streaming or unary error. The Connect protocol does for
+	// streams, but sends a unary error as a whole non-200 response. gRPC sends
+	// the status in HTTP trailers, after headers. gRPC-Web sends a
+	// trailers-only response, with the status in the headers. WebSocket sends
+	// headers in its first message, before any error. It carries only
+	// client-streaming and bidi RPCs, so a unary RPC uses the Connect protocol.
+	run := func(t *testing.T, streamingErrorHeaders, unaryErrorHeaders, http1 bool, opts ...connecthttp.Option) {
+		t.Helper()
+		t.Run("bidi_headers_before_message", func(t *testing.T) {
+			t.Parallel()
+			// The server sends headers, then waits for a request message before
+			// sending anything else. A client that needs the headers before it
+			// sends would deadlock if headers only arrived with a message.
+			synctest.Test(t, func(t *testing.T) {
+				transport := newTransport(t, &pluggablePingServer{
+					cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+						info, _ := connect.CallInfoForServerContext(ctx)
+						info.ResponseHeader().Set("X-Greeting", "hello")
+						if err := stream.SendHeaders(); err != nil {
+							return err
+						}
+						request, err := stream.Receive()
+						if err != nil {
+							return err
+						}
+						return stream.Send(&pingv1.CumSumResponse{Sum: request.GetNumber()})
+					},
+				}, http1, opts...)
+				stream, callInfo := openStream(t, t.Context(), transport, cumSumSpec)
+				// AwaitResponseHeader opens the stream.
+				assert.Nil(t, callInfo.AwaitResponseHeader())
+				assert.Equal(t, callInfo.ResponseHeader().Get("X-Greeting"), "hello")
+				// AwaitResponseHeader is idempotent.
+				assert.Nil(t, callInfo.AwaitResponseHeader())
+				assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 42}))
+				var response pingv1.CumSumResponse
+				assert.Nil(t, stream.Receive(&response))
+				assert.Equal(t, response.GetSum(), 42)
+				assert.Nil(t, stream.CloseSend())
+				assertEndOfStream(t, stream.Receive(&response), "final Receive")
+				assert.Equal(t, callInfo.ResponseHeader().Get("X-Greeting"), "hello")
+			})
+		})
+		t.Run("bidi_error_without_headers", func(t *testing.T) {
+			t.Parallel()
+			transport := newTransport(t, &pluggablePingServer{
+				cumSum: func(context.Context, pingv1connect.PingServiceCumSumServerStream) error {
+					return connect.NewError(connect.CodeResourceExhausted, "busy")
+				},
+			}, http1, opts...)
+			stream, callInfo := openStream(t, t.Context(), transport, cumSumSpec)
+			assert.Nil(t, stream.SendHeaders())
+			assertErrorResponseHeaders(t, callInfo.AwaitResponseHeader(), streamingErrorHeaders)
+			var response pingv1.CumSumResponse
+			assert.Equal(t, connect.CodeOf(stream.Receive(&response)), connect.CodeResourceExhausted)
+		})
+		t.Run("unary_error", func(t *testing.T) {
+			t.Parallel()
+			transport := newTransport(t, &pluggablePingServer{
+				ping: func(context.Context, *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+					return nil, connect.NewError(connect.CodeResourceExhausted, "busy")
+				},
+			}, http1, opts...)
+			stream, callInfo := openStream(t, t.Context(), transport, connect.Spec{
+				StreamType: connect.StreamTypeUnary,
+				Procedure:  pingv1connect.PingServicePingProcedure,
+			})
+			assert.Nil(t, stream.Send(&pingv1.PingRequest{Number: 7}))
+			assert.Nil(t, stream.CloseSend())
+			assertErrorResponseHeaders(t, callInfo.AwaitResponseHeader(), unaryErrorHeaders)
+			var response pingv1.PingResponse
+			assert.Equal(t, connect.CodeOf(stream.Receive(&response)), connect.CodeResourceExhausted)
+		})
+		t.Run("bidi_canceled", func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				transport := newTransport(t, &pluggablePingServer{
+					cumSum: func(context.Context, pingv1connect.PingServiceCumSumServerStream) error {
+						<-release
+						return nil
+					},
+				}, http1, opts...)
+				defer close(release)
+				ctx, cancel := context.WithCancel(t.Context())
+				stream, callInfo := openStream(t, ctx, transport, cumSumSpec)
+				assert.Nil(t, stream.SendHeaders())
+				received := make(chan error, 1)
+				go func() {
+					received <- callInfo.AwaitResponseHeader()
+				}()
+				synctest.Wait()
+				select {
+				case err := <-received:
+					t.Fatalf("AwaitResponseHeader returned %v before the server sent headers", err)
+				default:
+				}
+				cancel()
+				assertEndOfStream(t, <-received, "AwaitResponseHeader after cancel")
+				var response pingv1.CumSumResponse
+				assert.Equal(t, connect.CodeOf(stream.Receive(&response)), connect.CodeCanceled)
+			})
+		})
+		t.Run("unary", func(t *testing.T) {
+			t.Parallel()
+			transport := newTransport(t, &pluggablePingServer{
+				ping: func(ctx context.Context, request *pingv1.PingRequest) (*pingv1.PingResponse, error) {
+					info, _ := connect.CallInfoForServerContext(ctx)
+					info.ResponseHeader().Set("X-Greeting", "hello")
+					return &pingv1.PingResponse{Number: request.GetNumber()}, nil
+				},
+			}, http1, opts...)
+			stream, callInfo := openStream(t, t.Context(), transport, connect.Spec{
+				StreamType: connect.StreamTypeUnary,
+				Procedure:  pingv1connect.PingServicePingProcedure,
+			})
+			assert.Nil(t, stream.Send(&pingv1.PingRequest{Number: 7}))
+			assert.Nil(t, stream.CloseSend())
+			assert.Nil(t, callInfo.AwaitResponseHeader())
+			assert.Equal(t, callInfo.ResponseHeader().Get("X-Greeting"), "hello")
+			var response pingv1.PingResponse
+			assert.Nil(t, stream.Receive(&response))
+			assert.Equal(t, response.GetNumber(), 7)
+		})
+	}
+	t.Run("connect", func(t *testing.T) {
+		t.Parallel()
+		run(t, true, false, false)
+	})
+	t.Run("grpc", func(t *testing.T) {
+		t.Parallel()
+		run(t, true, true, false, connecthttp.WithGRPC())
+	})
+	t.Run("grpcweb", func(t *testing.T) {
+		t.Parallel()
+		run(t, false, false, false, connecthttp.WithGRPCWeb())
+	})
+	t.Run("websocket", func(t *testing.T) {
+		t.Parallel()
+		run(t, true, false, true, connecthttp.WithWebSocket())
+	})
+}
+
+// headerStream wraps a stream and forwards only the ClientStream methods, like
+// an interceptor's wrapper.
+type headerStream struct {
+	connect.ClientStream
+}
+
+func TestAwaitResponseHeaderThroughInterceptor(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	srv := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(srv, &pluggablePingServer{
+		cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+			info, _ := connect.CallInfoForServerContext(ctx)
+			info.ResponseHeader().Set("X-Greeting", "hello")
+			return stream.SendHeaders()
+		},
+	})
+	connecthttp.Mount(mux, srv)
+	server := memhttptest.NewServer(t, mux)
+	wrap := func(next connect.ClientFunc) connect.ClientFunc {
+		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+			stream, err := next(ctx, spec)
+			if err != nil {
+				return nil, err
+			}
+			return headerStream{stream}, nil
+		}
+	}
+	client := connect.NewClient(connecthttp.NewTransport(server.Client(), server.URL()), wrap)
+	ctx, info := connect.NewClientContext(t.Context())
+	stream, err := client.CallClientStream(ctx, connect.Spec{
+		StreamType: connect.StreamTypeBidi,
+		Procedure:  pingv1connect.PingServiceCumSumProcedure,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	assert.Nil(t, info.AwaitResponseHeader())
+	assert.Equal(t, info.ResponseHeader().Get("X-Greeting"), "hello")
+}
+
+// TestAwaitResponseHeaderWebSocketDialError verifies that AwaitResponseHeader
+// returns io.EOF when the WebSocket handshake fails, and Receive then reports
+// why.
+func TestAwaitResponseHeaderWebSocketDialError(t *testing.T) {
+	t.Parallel()
+	server := newWebSocketServer(t, &pluggablePingServer{})
+	client := connect.NewClient(connecthttp.NewTransport(
+		&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
+	))
+	ctx, info := connect.NewClientContext(t.Context())
+	stream, err := client.CallClientStream(ctx, connect.Spec{
+		StreamType: connect.StreamTypeBidi,
+		Procedure:  "/connect.ping.v1.PingService/NoSuchMethod",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	assertEndOfStream(t, info.AwaitResponseHeader(), "AwaitResponseHeader")
+	var response pingv1.CumSumResponse
+	assert.Equal(t, connect.CodeOf(stream.Receive(&response)), connect.CodeUnimplemented)
+}
+
+func TestAwaitResponseHeaderUnsupported(t *testing.T) {
+	t.Parallel()
+	t.Run("no_rpc", func(t *testing.T) {
+		t.Parallel()
+		_, info := connect.NewClientContext(t.Context())
+		assert.ErrorIs(t, info.AwaitResponseHeader(), errors.ErrUnsupported)
+	})
+	t.Run("reused_call_info", func(t *testing.T) {
+		t.Parallel()
+		// The first RPC used a transport that installed the function. The
+		// second RPC uses a transport that doesn't.
+		ctx, info := connect.NewClientContext(t.Context())
+		info.SetAwaitResponseHeader(func() error { return nil })
+		client := connect.NewClient(transportWithoutAwait{})
+		_, err := client.CallClientStream(ctx, connect.Spec{
+			Procedure:  pingv1connect.PingServiceCumSumProcedure,
+			StreamType: connect.StreamTypeBidi,
+		})
+		assert.Equal(t, connect.CodeOf(err), connect.CodeUnavailable)
+		assert.ErrorIs(t, info.AwaitResponseHeader(), errors.ErrUnsupported)
+	})
+}
+
+// transportWithoutAwait is a [connect.Transport] that doesn't install the
+// function for [connect.CallInfo.AwaitResponseHeader].
+type transportWithoutAwait struct{}
+
+func (transportWithoutAwait) NewClientStream(context.Context, connect.Spec) (connect.ClientStream, error) {
+	return nil, connect.NewError(connect.CodeUnavailable, "no stream")
+}
+
 // TestClientStreamReceiveFirst verifies that a client-streaming Receive before
 // any Send or CloseSend starts the request, so a server that fails the RPC
 // before reading any request message is heard.
