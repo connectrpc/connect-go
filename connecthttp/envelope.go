@@ -142,6 +142,7 @@ type envelopeReader struct {
 	compressionPool *compressionPool
 	readMaxBytes    int
 	stats           *connect.MessageStats
+	request         bool // reads requests: see malformedMessageCode
 }
 
 // Read reads the next enveloped message into a pooled buffer, decompressing
@@ -225,7 +226,12 @@ func (r *envelopeReader) Read() (*bytes.Buffer, uint8, *connect.Error) {
 		if buffer.Len() > 0 {
 			compressedSize = buffer.Len()
 			decompressed := bufferpool.Get()
-			err := r.compressionPool.Decompress(decompressed, buffer, int64(r.readMaxBytes))
+			err := r.compressionPool.Decompress(
+				decompressed,
+				buffer,
+				int64(r.readMaxBytes),
+				malformedMessageCode(r.request),
+			)
 			bufferpool.Put(buffer)
 			buffer = decompressed
 			if err != nil {
@@ -267,7 +273,7 @@ func (r *envelopeReader) unmarshal(buffer *bytes.Buffer, message any) *connect.E
 		return nil
 	}
 	if err := r.codec.UnmarshalRead(r.ctx, buffer, message); err != nil {
-		return codecError(connect.CodeInvalidArgument, "unmarshal message", err)
+		return codecError(malformedMessageCode(r.request), "unmarshal message", err)
 	}
 	return nil
 }
