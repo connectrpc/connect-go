@@ -86,10 +86,10 @@ func asError(err error) (*connect.Error, bool) {
 	return connectErr, ok && connectErr != nil // Protect against typed nils (*connect.Error)(nil).
 }
 
-// malformedMessageCode returns the code for an enveloped or Connect unary
-// message that doesn't decompress or decode: [connect.CodeInternal], as for
-// the other protocol errors of these readers. The exception is a request. It
-// is the argument of the RPC, so a handler uses [connect.CodeInvalidArgument].
+// malformedMessageCode returns the code for a message that doesn't
+// decompress or decode: [connect.CodeInternal], as for other protocol
+// errors. The exception is a request. It is the argument of the RPC, so a
+// handler uses [connect.CodeInvalidArgument].
 func malformedMessageCode(request bool) connect.Code {
 	if request {
 		return connect.CodeInvalidArgument

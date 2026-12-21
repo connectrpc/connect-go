@@ -473,9 +473,11 @@ func websocketCause(err error) error {
 	return err
 }
 
-// newWebSocketDecodeError uses invalid_argument, as RFC 008 §6.1 requires.
-func newWebSocketDecodeError(err error) *connect.Error {
-	return connect.NewError(connect.CodeInvalidArgument, "protocol error: unmarshal message: "+err.Error()).WithCause(errWebSocketProtocol)
+// newWebSocketDecodeError reports a B payload that doesn't decode. request
+// says whether it is a request message: see malformedMessageCode.
+func newWebSocketDecodeError(request bool, err error) *connect.Error {
+	code := malformedMessageCode(request)
+	return connect.NewError(code, "protocol error: unmarshal message: "+err.Error()).WithCause(errWebSocketProtocol)
 }
 
 func websocketFrameName(messageType websocket.MessageType) string {

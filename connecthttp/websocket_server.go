@@ -126,7 +126,7 @@ func (s *websocketServerStream) Receive(msg any) error {
 	}
 	s.info.ReceiveStats = connect.MessageStats{Size: message.buffer.Len()}
 	if err := s.codec.UnmarshalRead(s.ctx, message.buffer, msg); err != nil {
-		return s.fail(newWebSocketDecodeError(err))
+		return s.fail(newWebSocketDecodeError(true, err))
 	}
 	return nil
 }

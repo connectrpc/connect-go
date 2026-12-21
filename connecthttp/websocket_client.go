@@ -352,7 +352,7 @@ func (s *websocketClientStream) receive(msg any) error {
 		case websocketMarkerBody:
 			s.info.ReceiveStats = connect.MessageStats{Size: buffer.Len()}
 			if err := s.config.codec.UnmarshalRead(s.ctx, buffer, msg); err != nil {
-				return newWebSocketDecodeError(err)
+				return newWebSocketDecodeError(false, err)
 			}
 			return nil
 		case websocketMarkerServerEndStream:
