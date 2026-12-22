@@ -66,9 +66,9 @@ func TestTransportCachesClientState(t *testing.T) {
 	assert.Equal(t, stateB.opts.readMaxBytes, 1)
 	stream, err := transport.NewClientStream(t.Context(), specA)
 	assert.Nil(t, err)
-	unary, ok := stream.(*connectUnaryClientStream)
+	unary, ok := stream.(*clientStream)
 	assert.True(t, ok)
-	assert.True(t, unary.protoClient == stateA.client)
+	assert.True(t, unary.protocolClient == stateA.client)
 	assert.Equal(t, calls.Load(), 2)
 }
 
