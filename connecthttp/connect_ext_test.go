@@ -4317,6 +4317,68 @@ func TestClientDisconnectBeforeCancel(t *testing.T) {
 	}
 }
 
+func TestClientCancelServerReceiveCanceled(t *testing.T) {
+	t.Parallel()
+	const closeAbortRaceAttempts = 10
+	protocols := map[string][]connecthttp.Option{
+		"connect": nil,
+		"grpc":    {connecthttp.WithGRPC()},
+		"grpcweb": {connecthttp.WithGRPCWeb()},
+	}
+	for protocolName, opts := range protocols {
+		for _, http2 := range []bool{true, false} {
+			for _, closeSend := range []bool{true, false} {
+				name := fmt.Sprintf("%s/http2=%v/closeSend=%v", protocolName, http2, closeSend)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					received := make(chan struct{}, 1)
+					handlerErr := make(chan error, 1)
+					pingServer := &pluggablePingServer{
+						sum: func(_ context.Context, stream pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
+							var err error
+							for err == nil {
+								if _, err = stream.Receive(); err == nil {
+									received <- struct{}{}
+								}
+							}
+							handlerErr <- err
+							return nil, err
+						},
+					}
+					mux := http.NewServeMux()
+					srv := connect.NewServer()
+					pingv1connect.RegisterPingServiceHandler(srv, pingServer)
+					connecthttp.Mount(mux, srv)
+					server := memhttptest.NewServer(t, mux)
+					httpClient := server.Client()
+					if !http2 {
+						httpClient = &http.Client{Transport: server.TransportHTTP1()}
+					}
+					client := connect.NewClient(connecthttp.NewTransport(httpClient, server.URL(), opts...))
+					spec := connect.Spec{
+						StreamType: connect.StreamTypeClient,
+						Procedure:  pingv1connect.PingServiceSumProcedure,
+					}
+					for range closeAbortRaceAttempts {
+						ctx, cancel := context.WithCancel(t.Context())
+						stream, err := client.CallClientStream(ctx, spec)
+						assert.Nil(t, err)
+						assert.Nil(t, stream.Send(&pingv1.SumRequest{Number: 1}))
+						<-received
+						cancel()
+						if closeSend {
+							_ = stream.CloseSend()
+						}
+						_ = stream.Close()
+						err = <-handlerErr
+						assert.Equal(t, connect.CodeOf(err), connect.CodeCanceled, assert.Sprintf("handler Receive: %v", err))
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestBlankImportCodeGeneration tests that services.connect.go is generated with
 // blank import statements to services.pb.go so that the service's Descriptor is
 // available in the global proto registry.
