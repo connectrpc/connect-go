@@ -87,6 +87,93 @@ func BenchmarkCanonicalizeContentType(b *testing.B) {
 	})
 }
 
+func TestCanonicalizeContentTypeSlowParity(t *testing.T) {
+	t.Parallel()
+	inputs := []string{
+		"",
+		"application",
+		"/",
+		"/json",
+		"application/",
+		"application/json",
+		"application/json2",
+		"application/json;",
+		"application/json;   ",
+		"application/json; ;",
+		"application/json; charset=utf-8",
+		"application/json; charset=UTF-8",
+		"application/json; Charset=Utf-8",
+		"application/json; charset=utf-8;",
+		"application/json; charset=utf-8; ",
+		"application/json; charset=utf-8; ;",
+		`application/json; charset="utf-8"`,
+		`application/json; charset="UTF-8"`,
+		`application/json; charset="utf-8" `,
+		`application/json; charset="utf-8";`,
+		`application/json; charset="utf\-8"`,
+		`application/json; charset="utf-8`,
+		"application/json; charset=\"utf-8\r\n\"",
+		`application/json; charset=""`,
+		"application/json; charset=latin1",
+		"application/json; charset=Shift-JIS",
+		"application/json; charset*=utf-8''latin1",
+		"application/json; charset*=utf-8''utf-8",
+		"application/json; foo=bar",
+		"application/json; foo=bar;",
+		`application/json; foo="bar"`,
+		`application/json; foo="bar"extra`,
+		`application/json; foo=""`,
+		"application/json; foo=bar; baz=qux",
+		"application/json; foo=a; foo=b",
+		"application/json; foo=a; foo=a",
+		"application/json; \u00a0charset=utf-8",
+		"application/json; charset=utf-8\u00a0",
+		"application/json; charset=utf-8\t",
+		"application/connect+json; charset=UTF-8",
+		"application/connect+json; charset=latin1",
+		"application/grpc+json; charset=utf-8",
+		"application/grpc+proto; charset=latin1",
+		"application/proto; foo=bar",
+		"application/proto; foo",
+		"application/proto; =bar",
+		"application/proto; foo=",
+		"application/proto; foo=a/b",
+		"application/a/b; charset=utf-8",
+		"application/json ; charset=utf-8",
+		"APPLICATION/json; charset=utf-8",
+		"application/json; foo=\"\x00\"",
+		"application/json; charset=\"\x00\"",
+	}
+	for _, input := range inputs {
+		assert.Equal(
+			t,
+			canonicalizeContentType(input),
+			canonicalizeContentTypeSlow(input),
+			assert.Sprintf("input %q", input),
+		)
+	}
+}
+
+//nolint:paralleltest // testing.AllocsPerRun cannot run in parallel
+func TestCanonicalizeContentTypeAllocs(t *testing.T) {
+	cases := []string{
+		"application/json",
+		"application/json; charset=utf-8",
+		"application/json; charset=UTF-8",
+		`application/json; charset="utf-8"`,
+		"application/connect+json; charset=utf-8",
+		"application/json; foo=utf-8",
+		"application/proto; charset=latin1",
+		"application/json; ",
+	}
+	for _, input := range cases {
+		allocs := testing.AllocsPerRun(50, func() {
+			_ = canonicalizeContentType(input)
+		})
+		assert.Equal(t, allocs, 0.0, assert.Sprintf("input %q allocated %.0f times", input, allocs))
+	}
+}
+
 func TestNegotiateCompression(t *testing.T) {
 	t.Parallel()
 	// pools builds the server's compressors. Order is the order they're

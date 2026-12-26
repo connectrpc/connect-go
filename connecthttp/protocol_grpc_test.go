@@ -15,11 +15,15 @@
 package connecthttp
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"testing"
@@ -302,6 +306,160 @@ func BenchmarkGRPCTimeoutEncoding(b *testing.B) {
 			b.Fatalf("grpcEncodeTimeout(%q) = %s, want %s", input, got, want)
 		}
 	}
+}
+
+func BenchmarkGRPCWebTrailerUnmarshal(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "status_only", payload: "grpc-status: 0\r\n"},
+		{name: "error_with_custom", payload: "grpc-status: 5\r\ngrpc-message: resource%20not%20found\r\nx-request-id: req-123456\r\nx-trace-id: trace-abcdef\r\n"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			frame := make([]byte, envelopePrefixSize+len(tc.payload))
+			frame[0] = grpcFlagEnvelopeTrailer
+			binary.BigEndian.PutUint32(frame[1:envelopePrefixSize], uint32(len(tc.payload)))
+			copy(frame[envelopePrefixSize:], tc.payload)
+			reader := bytes.NewReader(frame)
+			b.ReportAllocs()
+			for b.Loop() {
+				reader.Reset(frame)
+				unmarshaler := grpcUnmarshaler{
+					envelopeReader: envelopeReader{
+						ctx:    b.Context(),
+						reader: reader,
+					},
+					web: true,
+				}
+				err := unmarshaler.Unmarshal(nil)
+				if !errors.Is(err, errSpecialEnvelope) {
+					b.Fatalf("unexpected error: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestGRPCWebTrailerUnmarshalParity(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "empty", payload: ""},
+		{name: "ok_crlf", payload: "grpc-status: 0\r\n"},
+		{name: "ok_lf", payload: "grpc-status: 0\n"},
+		{name: "error_and_details", payload: "grpc-status: 5\r\ngrpc-message: not%20found\r\ngrpc-status-details-bin: CgA\r\n"},
+		{name: "custom_duplicate_keys", payload: "grpc-status: 0\r\nx-custom: one\r\nX-Custom: two\r\n"},
+		{name: "leading_and_trailing_ows", payload: "grpc-status: \t 0 \t \r\nx-empty:   \t \r\n"},
+		{name: "obs_text_value", payload: "grpc-status: 0\r\nx-bin: \x80\xff\r\n"},
+		{name: "blank_line_stops_parsing", payload: "grpc-status: 0\r\n\r\nx-ignored: 1\r\n"},
+		{name: "leading_blank_line", payload: "\r\ngrpc-status: 0\r\n"},
+		{name: "obs_fold_continuation", payload: "grpc-status: 0\r\nx-fold: part1\r\n part2\r\n"},
+		{name: "space_before_colon", payload: "bad key: val\r\n"},
+		{name: "missing_trailing_newline", payload: "grpc-status: 0"},
+		{name: "missing_colon", payload: "grpc-status\r\n"},
+		{name: "leading_space_first_line", payload: " grpc-status: 0\r\n"},
+		{name: "double_cr", payload: "grpc-status: 0\r\r\n"},
+		{name: "del_in_value", payload: "grpc-status: 0\x7f\r\n"},
+		{name: "control_in_value", payload: "grpc-status: 0\x01\r\n"},
+		{name: "empty_key", payload: ": value\r\n"},
+		{name: "only_spaces_line", payload: "grpc-status: 0\r\n   \r\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// Reference oracle: textproto.NewReader(bufio.NewReader(payload+"\n")).ReadMIMEHeader().
+			oracleBuf := bytes.NewBufferString(tc.payload)
+			_ = oracleBuf.WriteByte('\n')
+			oracleHeader, oracleErr := textproto.NewReader(bufio.NewReader(oracleBuf)).ReadMIMEHeader()
+
+			frame := make([]byte, envelopePrefixSize+len(tc.payload))
+			frame[0] = grpcFlagEnvelopeTrailer
+			binary.BigEndian.PutUint32(frame[1:envelopePrefixSize], uint32(len(tc.payload)))
+			copy(frame[envelopePrefixSize:], tc.payload)
+			unmarshaler := grpcUnmarshaler{
+				envelopeReader: envelopeReader{
+					ctx:    t.Context(),
+					reader: bytes.NewReader(frame),
+				},
+				web: true,
+			}
+			gotErr := unmarshaler.Unmarshal(nil)
+			if oracleErr != nil {
+				assert.NotNil(t, gotErr)
+				assert.Equal(t, gotErr.Code(), connect.CodeInternal)
+				assert.Equal(t, gotErr.Message(), "gRPC-Web protocol error: trailers invalid: "+oracleErr.Error())
+				return
+			}
+			assert.True(t, errors.Is(gotErr, errSpecialEnvelope))
+			if diff := cmp.Diff(http.Header(oracleHeader), unmarshaler.WebTrailer()); diff != "" {
+				t.Fatalf("trailer mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+//nolint:paralleltest // testing.Benchmark cannot run in parallel
+func TestGRPCWebTrailerUnmarshalAvoidsBufioAlloc(t *testing.T) {
+	payload := "grpc-status: 0\r\n"
+	frame := make([]byte, envelopePrefixSize+len(payload))
+	frame[0] = grpcFlagEnvelopeTrailer
+	binary.BigEndian.PutUint32(frame[1:envelopePrefixSize], uint32(len(payload)))
+	copy(frame[envelopePrefixSize:], payload)
+	reader := bytes.NewReader(frame)
+	unmarshaler := grpcUnmarshaler{
+		envelopeReader: envelopeReader{ctx: t.Context(), reader: reader},
+		web:            true,
+	}
+	// Warm bufferpool once before measuring.
+	assert.True(t, errors.Is(unmarshaler.Unmarshal(nil), errSpecialEnvelope))
+
+	var lastHeader http.Header
+	res := testing.Benchmark(func(b *testing.B) {
+		b.Helper()
+		b.ReportAllocs()
+		for b.Loop() {
+			reader.Reset(frame)
+			unmarshaler.bytesRead = 0
+			unmarshaler.webTrailer = nil
+			if err := unmarshaler.Unmarshal(nil); !errors.Is(err, errSpecialEnvelope) {
+				b.Fatalf("unexpected error: %v", err)
+			}
+			lastHeader = unmarshaler.WebTrailer()
+		}
+	})
+	assert.Equal(t, lastHeader.Get(grpcHeaderStatus), "0")
+	// Without bufio.NewReader's 4 KiB buffer, parsing "grpc-status: 0\r\n"
+	// stays below 4 KiB/op even when -race drops sync.Pool entries.
+	if bytesPerOp := res.AllocedBytesPerOp(); bytesPerOp >= 4096 {
+		t.Fatalf("grpc-web trailer unmarshal allocated %d B/op, want < 4096 B/op", bytesPerOp)
+	}
+}
+
+func TestGRPCPercentCodingLongAndEdgeParity(t *testing.T) {
+	t.Parallel()
+	inputs := []string{
+		"",
+		"plain ascii ~!@#$^&*()_+-=",
+		"%",
+		"%%%",
+		"Hello, 世界",
+		strings.Repeat("Hello, 世界 100% \x00\x7f\n", 8), // >64 bytes builder path
+		"100%25 done, %00%1F%7F%80%FF %zz %4 %",
+		strings.Repeat("prefix-%E4%B8%96%E7%95%8C-100%-bad%zz-", 6), // >64 bytes decode path
+	}
+	for _, input := range inputs {
+		encoded := grpcPercentEncode(input)
+		assert.Equal(t, grpcPercentDecode(encoded), input, assert.Sprintf("roundtrip %q", input))
+	}
+	assert.Equal(
+		t,
+		grpcPercentDecode(strings.Repeat("a%20b%zz", 12)),
+		strings.Repeat("a b%zz", 12),
+	)
 }
 
 func TestGRPCValidateResponseContentType(t *testing.T) {

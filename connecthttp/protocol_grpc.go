@@ -645,6 +645,10 @@ func (u *grpcUnmarshaler) Unmarshal(message any) *connect.Error {
 		return connect.Errorf(connect.CodeInternal, "protocol error: invalid envelope flags %d", flags)
 	}
 
+	if trailer, ok := parseGRPCWebTrailers(data.Bytes()); ok {
+		u.webTrailer = trailer
+		return errSpecialEnvelope
+	}
 	// Per the gRPC-Web specification, trailers should be encoded as an HTTP/1
 	// headers block _without_ the terminating newline. To make the headers
 	// parseable by net/textproto, we need to add the newline.
@@ -663,6 +667,120 @@ func (u *grpcUnmarshaler) Unmarshal(message any) *connect.Error {
 	}
 	u.webTrailer = http.Header(mimeHeader)
 	return errSpecialEnvelope
+}
+
+// parseGRPCWebTrailers parses standard HTTP/1 trailer blocks directly from raw
+// without allocating a bufio.Reader. Non-standard or malformed inputs return
+// (nil, false) so callers fall back to net/textproto for identical semantics.
+func parseGRPCWebTrailers(raw []byte) (http.Header, bool) {
+	if len(raw) == 0 {
+		return make(http.Header), true
+	}
+	const maxFastTrailerBytes = 64 * 1024
+	if raw[0] == ' ' || raw[0] == '\t' || raw[len(raw)-1] != '\n' || len(raw) > maxFastTrailerBytes {
+		return nil, false
+	}
+	lineCount, ok := countGRPCWebTrailerLines(raw)
+	if !ok {
+		return nil, false
+	}
+	if lineCount == 0 {
+		return make(http.Header), true
+	}
+	header := make(http.Header, lineCount)
+	values := make([]string, lineCount)
+	valIdx := 0
+	for pos := 0; pos < len(raw); {
+		nlOffset := bytes.IndexByte(raw[pos:], '\n')
+		line := trimTrailerLineEnd(raw[pos : pos+nlOffset])
+		pos += nlOffset + 1
+		if len(line) == 0 {
+			break
+		}
+		key, val, valid := parseGRPCWebTrailerLine(line)
+		if !valid {
+			return nil, false
+		}
+		if existing := header[key]; existing == nil {
+			slot := values[valIdx : valIdx+1 : valIdx+1]
+			valIdx++
+			slot[0] = val
+			header[key] = slot
+		} else {
+			header[key] = append(existing, val)
+		}
+	}
+	return header, true
+}
+
+func countGRPCWebTrailerLines(raw []byte) (int, bool) {
+	lineCount := 0
+	for pos := 0; pos < len(raw); {
+		nlOffset := bytes.IndexByte(raw[pos:], '\n')
+		if nlOffset < 0 {
+			return 0, false
+		}
+		line := trimTrailerLineEnd(raw[pos : pos+nlOffset])
+		if len(line) == 0 {
+			break
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			return 0, false
+		}
+		lineCount++
+		pos += nlOffset + 1
+	}
+	return lineCount, true
+}
+
+func trimTrailerLineEnd(line []byte) []byte {
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		return line[:len(line)-1]
+	}
+	return line
+}
+
+func parseGRPCWebTrailerLine(line []byte) (string, string, bool) {
+	for len(line) > 0 && (line[len(line)-1] == ' ' || line[len(line)-1] == '\t') {
+		line = line[:len(line)-1]
+	}
+	colonIdx := bytes.IndexByte(line, ':')
+	if colonIdx <= 0 {
+		return "", "", false
+	}
+	rawKey := line[:colonIdx]
+	rawVal := line[colonIdx+1:]
+	for _, char := range rawKey {
+		if !httpTokenBytes[char] {
+			return "", "", false
+		}
+	}
+	for _, char := range rawVal {
+		if (char < ' ' && char != '\t') || char == 0x7f {
+			return "", "", false
+		}
+	}
+	for len(rawVal) > 0 && (rawVal[0] == ' ' || rawVal[0] == '\t') {
+		rawVal = rawVal[1:]
+	}
+	key := canonicalGRPCTrailerKey(rawKey)
+	if len(rawVal) == 1 && rawVal[0] == '0' {
+		return key, "0", true
+	}
+	return key, string(rawVal), true
+}
+
+func canonicalGRPCTrailerKey(rawKey []byte) string {
+	switch string(rawKey) {
+	case "grpc-status", grpcHeaderStatus:
+		return grpcHeaderStatus
+	case "grpc-message", grpcHeaderMessage:
+		return grpcHeaderMessage
+	case "grpc-status-details-bin", grpcHeaderDetails:
+		return grpcHeaderDetails
+	default:
+		return textproto.CanonicalMIMEHeaderKey(string(rawKey))
+	}
 }
 
 func (u *grpcUnmarshaler) WebTrailer() http.Header {
@@ -1018,18 +1136,45 @@ func grpcPercentEncode(msg string) string {
 	if hexCount == 0 {
 		return msg
 	}
+	outLen := len(msg) + 2*hexCount
+	const stackBufSize = 64
+	if outLen <= stackBufSize {
+		var buf [stackBufSize]byte
+		pos := 0
+		for i := range len(msg) {
+			char := msg[i]
+			if grpcShouldEscape(char) {
+				buf[pos] = '%'
+				buf[pos+1] = upperhex[char>>4]
+				buf[pos+2] = upperhex[char&15]
+				pos += 3
+			} else {
+				buf[pos] = char
+				pos++
+			}
+		}
+		return string(buf[:pos])
+	}
 	// We need to escape some characters, so we'll need to allocate a new string.
 	var out strings.Builder
-	out.Grow(len(msg) + 2*hexCount)
+	out.Grow(outLen)
+	var hexBuf [3]byte
+	hexBuf[0] = '%'
+	start := 0
 	for i := range len(msg) {
-		switch char := msg[i]; {
-		case grpcShouldEscape(char):
-			out.WriteByte('%')
-			out.WriteByte(upperhex[char>>4])
-			out.WriteByte(upperhex[char&15])
-		default:
-			out.WriteByte(char)
+		char := msg[i]
+		if grpcShouldEscape(char) {
+			if i > start {
+				out.WriteString(msg[start:i])
+			}
+			hexBuf[1] = upperhex[char>>4]
+			hexBuf[2] = upperhex[char&15]
+			out.Write(hexBuf[:])
+			start = i + 1
 		}
+	}
+	if start < len(msg) {
+		out.WriteString(msg[start:])
 	}
 	return out.String()
 }
@@ -1038,18 +1183,51 @@ func grpcPercentEncode(msg string) string {
 // spec forbids discarding a message that fails to decode, so invalid escapes
 // are kept as-is.
 func grpcPercentDecode(input string) string {
-	if strings.IndexByte(input, '%') < 0 {
+	first := strings.IndexByte(input, '%')
+	if first < 0 {
 		return input
+	}
+	const stackBufSize = 64
+	if len(input) <= stackBufSize {
+		var buf [stackBufSize]byte
+		pos := copy(buf[:], input[:first])
+		for i := first; i < len(input); {
+			if input[i] == '%' && i+2 < len(input) {
+				high, highOK := hexNibble(input[i+1])
+				low, lowOK := hexNibble(input[i+2])
+				if highOK && lowOK {
+					buf[pos] = high<<4 | low
+					pos++
+					i += 3
+					continue
+				}
+			}
+			buf[pos] = input[i]
+			pos++
+			i++
+		}
+		return string(buf[:pos])
 	}
 	var out strings.Builder
 	out.Grow(len(input))
-	for i := 0; i < len(input); i++ {
-		if input[i] == '%' && i+2 < len(input) && isHex(input[i+1]) && isHex(input[i+2]) {
-			out.WriteByte(unhex(input[i+1])<<4 | unhex(input[i+2]))
-			i += 2
-			continue
+	out.WriteString(input[:first])
+	for i := first; i < len(input); {
+		if input[i] == '%' && i+2 < len(input) {
+			high, highOK := hexNibble(input[i+1])
+			low, lowOK := hexNibble(input[i+2])
+			if highOK && lowOK {
+				out.WriteByte(high<<4 | low)
+				i += 3
+				continue
+			}
 		}
-		out.WriteByte(input[i])
+		next := strings.IndexByte(input[i+1:], '%')
+		if next < 0 {
+			out.WriteString(input[i:])
+			break
+		}
+		out.WriteString(input[i : i+1+next])
+		i += 1 + next
 	}
 	return out.String()
 }
@@ -1060,20 +1238,17 @@ func grpcShouldEscape(char byte) bool {
 	return char < ' ' || char > '~' || char == '%'
 }
 
-func unhex(char byte) byte {
+func hexNibble(char byte) (byte, bool) {
 	switch {
 	case '0' <= char && char <= '9':
-		return char - '0'
+		return char - '0', true
 	case 'a' <= char && char <= 'f':
-		return char - 'a' + 10
+		return char - 'a' + 10, true
 	case 'A' <= char && char <= 'F':
-		return char - 'A' + 10
+		return char - 'A' + 10, true
+	default:
+		return 0, false
 	}
-	return 0
-}
-
-func isHex(char byte) bool {
-	return ('0' <= char && char <= '9') || ('a' <= char && char <= 'f') || ('A' <= char && char <= 'F')
 }
 
 func grpcValidateResponseContentType(web bool, requestCodecName string, responseContentType string) *connect.Error {
