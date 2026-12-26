@@ -129,6 +129,12 @@ func (s *loggingClientStream) Close() error {
 	return err
 }
 
+// Unwrap returns the wrapped stream, so callers can reach optional methods
+// such as ReceiveHeaders that the wrapper doesn't implement.
+func (s *loggingClientStream) Unwrap() connect.ClientStream {
+	return s.ClientStream
+}
+
 // userAgentRecorder wraps an HTTP client and logs the User-Agent header of
 // each request.
 type userAgentRecorder struct {
