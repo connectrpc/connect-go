@@ -494,6 +494,10 @@ func (cc *connectUnaryClientConn) onResponseReceive(fn func(*http.Response)) {
 	cc.duplexCall.onResponseReceive = fn
 }
 
+func (cc *connectUnaryClientConn) awaitResponseHeader() error {
+	return cc.duplexCall.awaitResponseHeader()
+}
+
 func (cc *connectUnaryClientConn) validateResponse(response *http.Response) *connect.Error {
 	for key, values := range response.Header {
 		if name, ok := strings.CutPrefix(key, connectUnaryTrailerPrefix); ok {
@@ -649,6 +653,10 @@ func (cc *connectStreamingClientConn) onRequestSend(fn func(*http.Request)) {
 
 func (cc *connectStreamingClientConn) onResponseReceive(fn func(*http.Response)) {
 	cc.duplexCall.onResponseReceive = fn
+}
+
+func (cc *connectStreamingClientConn) awaitResponseHeader() error {
+	return cc.duplexCall.awaitResponseHeader()
 }
 
 func (cc *connectStreamingClientConn) validateResponse(response *http.Response) *connect.Error {
