@@ -324,27 +324,143 @@ func flushResponseWriter(w http.ResponseWriter) {
 }
 
 func canonicalizeContentType(contentType string) string {
-	// Typically, clients send Content-Type in canonical form, without
-	// parameters. In those cases, we'd like to avoid parsing and
-	// canonicalization overhead.
+	// Typically, clients send Content-Type in canonical form, either without
+	// parameters or with a single simple parameter such as "; charset=utf-8".
+	// In those cases, avoid mime.ParseMediaType's map allocation.
 	//
 	// See https://www.rfc-editor.org/rfc/rfc2045.html#section-5.1 for a full
 	// grammar.
-	var slashes int
-	for _, r := range contentType {
+	slashIdx := -1
+	baseEnd := -1
+	for i := range len(contentType) {
+		char := contentType[i]
 		switch {
-		case r >= 'a' && r <= 'z':
-		case r == '.' || r == '+' || r == '-':
-		case r == '/':
-			slashes++
+		case char >= 'a' && char <= 'z':
+		case char >= '0' && char <= '9':
+		case char == '.' || char == '+' || char == '-':
+		case char == '/':
+			if slashIdx >= 0 {
+				return canonicalizeContentTypeSlow(contentType)
+			}
+			slashIdx = i
+		case char == ';':
+			baseEnd = i
 		default:
 			return canonicalizeContentTypeSlow(contentType)
 		}
+		if baseEnd >= 0 {
+			break
+		}
 	}
-	if slashes == 1 {
-		return contentType
+	if baseEnd < 0 {
+		if slashIdx >= 0 {
+			return contentType
+		}
+		return canonicalizeContentTypeSlow(contentType)
+	}
+	if slashIdx <= 0 || slashIdx >= baseEnd-1 {
+		return canonicalizeContentTypeSlow(contentType)
+	}
+	if canonical, ok := canonicalizeSingleParam(contentType[:baseEnd], contentType[baseEnd+1:]); ok {
+		return canonical
 	}
 	return canonicalizeContentTypeSlow(contentType)
+}
+
+// canonicalizeSingleParam handles a lowercase type/subtype followed by either
+// a trailing semicolon or a single simple parameter without allocating a map.
+// Anything requiring full RFC 2045/2231 parsing (multiple parameters, '*'
+// continuations, backslash escapes, non-ASCII whitespace, malformed syntax, or a
+// non-utf-8 JSON charset) returns ("", false) to fall back to
+// mime.ParseMediaType.
+func canonicalizeSingleParam(base, rest string) (string, bool) {
+	rest = trimLeftASCIISpace(rest)
+	if rest == "" {
+		return base, true
+	}
+	keyEnd := 0
+	for keyEnd < len(rest) && httpTokenBytes[rest[keyEnd]] {
+		if rest[keyEnd] == '*' {
+			return "", false
+		}
+		keyEnd++
+	}
+	if keyEnd == 0 {
+		return "", false
+	}
+	key := rest[:keyEnd]
+	rest = trimLeftASCIISpace(rest[keyEnd:])
+	if len(rest) == 0 || rest[0] != '=' {
+		return "", false
+	}
+	rest = trimLeftASCIISpace(rest[1:])
+	val, rest, ok := consumeSimpleMediaParamValue(rest)
+	if !ok {
+		return "", false
+	}
+	rest = trimLeftASCIISpace(rest)
+	if rest != "" && (rest[0] != ';' || trimLeftASCIISpace(rest[1:]) != "") {
+		return "", false
+	}
+	if isJSONMediaType(base) && equalFoldLowerASCII(key, "charset") && !equalFoldLowerASCII(val, "utf-8") {
+		return "", false
+	}
+	return base, true
+}
+
+func consumeSimpleMediaParamValue(rest string) (string, string, bool) {
+	if len(rest) == 0 {
+		return "", "", false
+	}
+	if rest[0] == '"' {
+		for i := 1; i < len(rest); i++ {
+			char := rest[i]
+			if char == '"' {
+				return rest[1:i], rest[i+1:], true
+			}
+			if char == '\\' || char == '\r' || char == '\n' {
+				return "", "", false
+			}
+		}
+		return "", "", false
+	}
+	valEnd := 0
+	for valEnd < len(rest) && httpTokenBytes[rest[valEnd]] {
+		valEnd++
+	}
+	if valEnd == 0 {
+		return "", "", false
+	}
+	return rest[:valEnd], rest[valEnd:], true
+}
+
+func trimLeftASCIISpace(input string) string {
+	idx := 0
+	for idx < len(input) {
+		switch input[idx] {
+		case ' ', '\t', '\n', '\v', '\f', '\r':
+			idx++
+		default:
+			return input[idx:]
+		}
+	}
+	return ""
+}
+
+func equalFoldLowerASCII(input, lower string) bool {
+	if len(input) != len(lower) {
+		return false
+	}
+	for i := range len(input) {
+		char := input[i]
+		if char >= 'A' && char <= 'Z' {
+			char += 'a' - 'A'
+		}
+		if char != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func canonicalizeContentTypeSlow(contentType string) string {
