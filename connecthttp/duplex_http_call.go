@@ -154,10 +154,7 @@ func (d *duplexHTTPCall) sendUnary(data []byte) error {
 		payloadBody := &payloadCloser{data: data}
 		d.request.Body = payloadBody
 		d.request.ContentLength = int64(len(data))
-		d.request.GetBody = func() (io.ReadCloser, error) {
-			payloadBody.Rewind()
-			return payloadBody, nil
-		}
+		d.request.GetBody = payloadBody.GetBody
 		// Release the payload ensuring that after Send returns the
 		// payload is safe to be reused. See [http.RoundTripper] for
 		// more details.
@@ -477,33 +474,64 @@ func cloneURL(oldURL *url.URL) *url.URL {
 	return newURL
 }
 
+var errPayloadReleased = errors.New("request payload already released")
+
 // payloadCloser is an [io.ReadCloser] over a message. It's used to implement
 // the request body for unary calls. To safely reuse the message's buffer, call
 // Release once the response is received.
 type payloadCloser struct {
-	mu     sync.Mutex
-	data   []byte
-	offset int
+	mu       sync.Mutex // protects data and all readers' offsets
+	data     []byte
+	offset   int
+	copies   []*payloadCopy
+	released bool
+}
+
+// GetBody implements [http.Request.GetBody]. The transport may still be
+// reading the original request when it follows a redirect.
+func (p *payloadCloser) GetBody() (io.ReadCloser, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.released {
+		return nil, errPayloadReleased
+	}
+	body := &payloadCopy{payload: p}
+	p.copies = append(p.copies, body)
+	return body, nil
 }
 
 // Read implements [io.Reader].
 func (p *payloadCloser) Read(dst []byte) (int, error) {
+	return p.read(dst, &p.offset)
+}
+
+func (p *payloadCloser) read(dst []byte, offset *int) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.offset >= len(p.data) {
+	if *offset >= len(p.data) {
 		return 0, io.EOF
 	}
-	n := copy(dst, p.data[p.offset:])
-	p.offset += n
+	n := copy(dst, p.data[*offset:])
+	*offset += n
 	return n, nil
 }
 
 // WriteTo implements [io.WriterTo].
 func (p *payloadCloser) WriteTo(dst io.Writer) (int64, error) {
+	return p.writeTo(dst, &p.offset)
+}
+
+func (p *payloadCloser) writeTo(dst io.Writer, offset *int) (int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n, err := dst.Write(p.data[p.offset:])
-	p.offset += n
+	if *offset >= len(p.data) {
+		return 0, nil
+	}
+	n, err := dst.Write(p.data[*offset:])
+	*offset += n
+	if err == nil && *offset < len(p.data) {
+		err = io.ErrShortWrite
+	}
 	return int64(n), err
 }
 
@@ -512,24 +540,47 @@ func (p *payloadCloser) Close() error {
 	return nil
 }
 
-// Rewind rewinds the payload to the beginning. It must not be called after
-// Release, which is only called once the request is no longer retried.
-func (p *payloadCloser) Rewind() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.offset = 0
-}
-
 // Release detaches the payload so the caller's buffer is safe to reuse. The
-// transport may still be sending it if the server responded early, so unread
-// bytes are copied rather than dropped.
+// transport may still be sending one or more requests after an early response.
+// Keep a single copy of the suffix needed by the least advanced reader.
 func (p *payloadCloser) Release() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.offset < len(p.data) {
-		p.data = bytes.Clone(p.data[p.offset:])
+	if p.released {
+		return
+	}
+	p.released = true
+	minOffset := p.offset
+	for _, body := range p.copies {
+		minOffset = min(minOffset, body.offset)
+	}
+	if minOffset < len(p.data) {
+		p.data = bytes.Clone(p.data[minOffset:])
 	} else {
 		p.data = nil
 	}
-	p.offset = 0
+	p.offset -= minOffset
+	for _, body := range p.copies {
+		body.offset -= minOffset
+	}
+	p.copies = nil
+}
+
+// payloadCopy shares the original payload's buffer and lock, but has its own
+// read position.
+type payloadCopy struct {
+	payload *payloadCloser
+	offset  int
+}
+
+func (c *payloadCopy) Read(dst []byte) (int, error) {
+	return c.payload.read(dst, &c.offset)
+}
+
+func (c *payloadCopy) WriteTo(dst io.Writer) (int64, error) {
+	return c.payload.writeTo(dst, &c.offset)
+}
+
+func (c *payloadCopy) Close() error {
+	return nil
 }
