@@ -15,6 +15,7 @@
 package connecthttp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -141,25 +142,256 @@ func TestHTTPCallGetBody(t *testing.T) {
 // Release keeps the unread bytes after the caller reuses its buffer.
 func TestPayloadCloser(t *testing.T) {
 	t.Parallel()
-	data := []byte("hello world")
-	payload := &payloadCloser{data: data}
-	head := make([]byte, 6)
-	_, err := io.ReadFull(payload, head)
-	assert.Nil(t, err)
-	assert.Equal(t, string(head), "hello ")
-	payload.Rewind()
-	all, err := io.ReadAll(payload)
-	assert.Nil(t, err)
-	assert.Equal(t, string(all), "hello world")
+	const message = "hello world"
+	send := func(t *testing.T, data []byte, client payloadTestClient) *http.Request {
+		t.Helper()
+		call := newDuplexHTTPCall(t.Context(), client, &url.URL{}, connect.StreamTypeUnary, http.Header{})
+		call.SetValidateResponse(func(*http.Response) *connect.Error { return nil })
+		t.Cleanup(func() { assert.Nil(t, call.CloseRead()) })
+		assert.Nil(t, call.Send(data))
+		assert.Nil(t, call.CloseWrite())
+		return call.request
+	}
+	getBody := func(t *testing.T, req *http.Request) io.ReadCloser {
+		t.Helper()
+		body, err := req.GetBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { assert.Nil(t, body.Close()) })
+		return body
+	}
+	read := func(t *testing.T, body io.Reader, want string) {
+		t.Helper()
+		got, err := io.ReadAll(body)
+		assert.Nil(t, err)
+		assert.Equal(t, string(got), want)
+	}
+	t.Run("interleaved", func(t *testing.T) {
+		t.Parallel()
+		send(t, []byte(message), func(req *http.Request) {
+			read(t, io.LimitReader(req.Body, 6), "hello ")
+			first := getBody(t, req)
+			read(t, io.LimitReader(first, 2), "he")
+			second := getBody(t, req)
+			read(t, req.Body, "world")
+			read(t, second, message)
+			read(t, first, "llo world")
+		})
+	})
+	t.Run("concurrent", func(t *testing.T) {
+		t.Parallel()
+		send(t, []byte(message), func(req *http.Request) {
+			bodies := []io.ReadCloser{req.Body, getBody(t, req), getBody(t, req)}
+			// Every reader must start before any reader finishes.
+			var started, done sync.WaitGroup
+			started.Add(len(bodies))
+			for _, body := range bodies {
+				done.Go(func() {
+					read(t, io.LimitReader(body, 2), "he")
+					started.Done()
+					started.Wait()
+					read(t, body, "llo world")
+				})
+			}
+			done.Wait()
+		})
+	})
+	for _, test := range []struct {
+		name    string
+		offsets []int // original, then each copy
+		suffix  string
+	}{
+		{"original_only", []int{6}, "world"},
+		{"unread_copy", []int{6, len(message), 0}, message},
+		{"partial_copies", []int{6, 2, 4}, "llo world"},
+		{"original_behind", []int{2, 6, len(message)}, "llo world"},
+		{"all_read", []int{len(message), len(message), len(message)}, ""},
+	} {
+		t.Run("release/"+test.name, func(t *testing.T) {
+			t.Parallel()
+			data := []byte(message)
+			var bodies []io.ReadCloser
+			req := send(t, data, func(req *http.Request) {
+				bodies = append(bodies, req.Body)
+				for range test.offsets[1:] {
+					bodies = append(bodies, getBody(t, req))
+				}
+				for i, offset := range test.offsets {
+					read(t, io.LimitReader(bodies[i], int64(offset)), message[:offset])
+				}
+			})
+			clear(data) // The caller can reuse the buffer as soon as Send returns.
+			payload, ok := req.Body.(*payloadCloser)
+			assert.True(t, ok)
+			assert.Nil(t, payload.copies)
+			assert.Equal(t, string(payload.data), test.suffix)
+			if test.suffix == "" {
+				assert.Nil(t, payload.data)
+				assert.Zero(t, payload.offset)
+			}
+			body, err := req.GetBody()
+			assert.ErrorIs(t, err, errPayloadReleased)
+			assert.Nil(t, body)
+			for i, offset := range test.offsets {
+				read(t, bodies[i], message[offset:])
+			}
+			payload.Release() // Releasing again must leave the detached data alone.
+			assert.Equal(t, string(payload.data), test.suffix)
+		})
+	}
+	t.Run("write_to", func(t *testing.T) {
+		t.Parallel()
+		send(t, []byte(message), func(req *http.Request) {
+			for _, body := range []io.ReadCloser{req.Body, getBody(t, req)} {
+				writer, ok := body.(io.WriterTo)
+				if !assert.True(t, ok) {
+					return
+				}
+				read(t, io.LimitReader(body, 6), "hello ")
+				n, err := writer.WriteTo(shortWriter{})
+				assert.ErrorIs(t, err, io.ErrShortWrite)
+				assert.Equal(t, n, 1)
+				var dst bytes.Buffer
+				n, err = writer.WriteTo(&dst)
+				assert.Nil(t, err)
+				assert.Equal(t, n, 4)
+				assert.Equal(t, dst.String(), "orld")
+				n, err = writer.WriteTo(errWriter{io.ErrClosedPipe})
+				assert.Nil(t, err)
+				assert.Zero(t, n)
+			}
+		})
+	})
+}
 
-	payload.Rewind()
-	_, err = io.ReadFull(payload, head)
-	assert.Nil(t, err)
-	payload.Release()
-	copy(data, "XXXXXXXXXXX") // the caller reuses its buffer
-	rest, err := io.ReadAll(payload)
-	assert.Nil(t, err)
-	assert.Equal(t, string(rest), "world")
+type payloadTestClient func(*http.Request)
+
+func (c payloadTestClient) Do(req *http.Request) (*http.Response, error) {
+	c(req)
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write(data []byte) (int, error) {
+	return min(1, len(data)), nil
+}
+
+// TestUnaryRedirectBeforeBodyRead reproduces #1146. The server redirects
+// before reading the body, while the original transport is still sending it.
+func TestUnaryRedirectBeforeBodyRead(t *testing.T) {
+	t.Parallel()
+	want := bytes.Repeat([]byte("0123456789abcdef"), 1<<16) // 1 MiB
+	for _, test := range []struct {
+		name  string
+		path  string
+		early bool
+	}{
+		{name: "temporary", path: "/redirect"},
+		{name: "permanent", path: "/permanent"},
+		{name: "chain", path: "/chain"},
+		{name: "early_response", path: "/redirect", early: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				assert.Equal(t, req.Proto, "HTTP/1.1")
+				assert.Equal(t, req.Method, http.MethodPost)
+				switch req.URL.Path {
+				case "/chain":
+					http.Redirect(w, req, "/redirect", http.StatusTemporaryRedirect)
+				case "/redirect":
+					http.Redirect(w, req, "/target", http.StatusTemporaryRedirect)
+				case "/permanent":
+					http.Redirect(w, req, "/target", http.StatusPermanentRedirect)
+				case "/target":
+					if test.early {
+						controller := http.NewResponseController(w)
+						assert.Nil(t, controller.EnableFullDuplex())
+						assert.Nil(t, controller.Flush())
+					}
+					got, err := io.ReadAll(req.Body)
+					assert.Nil(t, err)
+					assert.Equal(t, len(got), len(want))
+					assert.True(t, bytes.Equal(got, want))
+					_, _ = w.Write([]byte("ok"))
+				}
+			}))
+			t.Cleanup(server.Close)
+			serverURL, err := url.Parse(server.URL + test.path)
+			assert.Nil(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			t.Cleanup(cancel)
+			for range 3 {
+				// Once GetBody has returned, let the first transport read a
+				// chunk before the redirected request starts sending.
+				redirected := make(chan struct{})
+				read := make(chan struct{})
+				reused := make(chan struct{})
+				client := server.Client()
+				client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+					if len(via) == 1 {
+						close(redirected)
+						select {
+						case <-read:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					if test.early {
+						// Keep the replay unread until Send returns the buffer.
+						req.Body = &delayedBody{ReadCloser: req.Body, ready: reused, done: ctx.Done()}
+					}
+					return nil
+				}
+				call := newDuplexHTTPCall(ctx, client, serverURL, connect.StreamTypeUnary, http.Header{})
+				call.onRequestSend = func(req *http.Request) {
+					req.Body = &delayedBody{ReadCloser: req.Body, ready: redirected, read: read, done: ctx.Done()}
+				}
+				call.SetValidateResponse(func(*http.Response) *connect.Error { return nil })
+				t.Cleanup(func() { assert.Nil(t, call.CloseRead()) })
+				data := bytes.Clone(want)
+				err := call.Send(data)
+				clear(data)
+				close(reused)
+				assert.Nil(t, err)
+				assert.Nil(t, call.CloseWrite())
+				status, err := call.ResponseStatusCode()
+				if !assert.Nil(t, err) {
+					return
+				}
+				assert.Equal(t, status, http.StatusOK)
+				body, err := io.ReadAll(call)
+				assert.Nil(t, err)
+				assert.Equal(t, string(body), "ok")
+			}
+		})
+	}
+}
+
+// delayedBody pauses the transport at its first read and optionally signals
+// when that read completes.
+type delayedBody struct {
+	io.ReadCloser
+
+	ready <-chan struct{}
+	read  chan struct{}
+	done  <-chan struct{}
+}
+
+func (b *delayedBody) Read(dst []byte) (int, error) {
+	select {
+	case <-b.ready:
+	case <-b.done:
+		return 0, context.Canceled
+	}
+	n, err := b.ReadCloser.Read(dst)
+	if b.read != nil {
+		close(b.read)
+		b.read = nil
+	}
+	return n, err
 }
 
 // TestUnaryRequestBodyAfterEarlyResponse tests that a unary request body is
