@@ -15,6 +15,7 @@
 package connecthttp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -78,11 +79,14 @@ func newWebSocketClientConfig(
 	}
 }
 
-// websocketClientStream's send and receive sides may run concurrently.
+// websocketClientStream's send and receive sides may run concurrently. After
+// the handshake, read owns the connection's reads, even during a long upload.
 type websocketClientStream struct {
 	callerCtx      context.Context //nolint:containedctx // classifies Send errors
 	ctx            context.Context //nolint:containedctx // the stream is the RPC's lifetime
-	ioCtx          context.Context //nolint:containedctx // ends shortly after ctx, see websocketGraceContext
+	sendCtx        context.Context //nolint:containedctx // ends on S or a read failure
+	ioCtx          context.Context //nolint:containedctx // ends shortly after sendCtx, see websocketGraceContext
+	stopSending    context.CancelFunc
 	cancel         context.CancelFunc
 	config         *websocketClientConfig
 	info           *connect.CallInfo
@@ -93,9 +97,15 @@ type websocketClientStream struct {
 	dialErr      error
 	stopWatching func() bool
 
-	sendClosed     bool
-	receivedHeader bool
-	receiveErr     error
+	sendClosed bool
+	receiveErr error
+
+	// read publishes header before the first body and trailer and readErr
+	// before closing messages. Only Receive updates the caller's CallInfo.
+	messages chan *bytes.Buffer
+	header   http.Header
+	trailer  http.Header
+	readErr  error
 
 	counter websocketByteCounter
 	body    websocketCountingBody
@@ -116,11 +126,16 @@ func newWebSocketClientStream(
 	info.ResponseEncoding = connect.CompressionNameIdentity
 	callerCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
-	ioCtx, _ := websocketGraceContext(ctx)
+	// Stop new sends immediately on S, but give any write already in progress
+	// time to finish. Canceling a write makes coder drop the connection.
+	sendCtx, stopSending := context.WithCancel(ctx)
+	ioCtx, _ := websocketGraceContext(sendCtx)
 	stream := &websocketClientStream{
 		callerCtx:      callerCtx,
 		ctx:            ctx,
 		ioCtx:          ioCtx,
+		sendCtx:        sendCtx,
+		stopSending:    stopSending,
 		cancel:         cancel,
 		config:         config,
 		info:           info,
@@ -146,7 +161,7 @@ func (s *websocketClientStream) send(msg any) error {
 	if err := s.callerCtx.Err(); err != nil {
 		return wrapIfContextError(err)
 	}
-	if s.sendClosed || s.ctx.Err() != nil {
+	if s.sendClosed || s.sendCtx.Err() != nil {
 		return io.EOF
 	}
 	body := bufferpool.Get()
@@ -159,6 +174,9 @@ func (s *websocketClientStream) send(msg any) error {
 		return err
 	}
 	if err := conn.Write(s.ioCtx, websocketBodyType(s.config.codec.Name()), body.Bytes()); err != nil {
+		if ctxErr := s.callerCtx.Err(); ctxErr != nil {
+			return wrapIfContextError(ctxErr)
+		}
 		return io.EOF
 	}
 	s.info.SendStats = connect.MessageStats{Size: body.Len() - 1}
@@ -166,7 +184,7 @@ func (s *websocketClientStream) send(msg any) error {
 }
 
 func (s *websocketClientStream) CloseSend() error {
-	if s.sendClosed || s.ctx.Err() != nil {
+	if s.sendClosed || s.sendCtx.Err() != nil {
 		return nil //nolint:nilerr // Receive reports the context error
 	}
 	conn, err := s.dial()
@@ -221,7 +239,12 @@ func (s *websocketClientStream) dial() (*websocket.Conn, error) {
 		s.conn, s.dialErr = s.handshake()
 		if s.dialErr != nil {
 			s.cancel()
+			return
 		}
+		// Allow read to reach S past a single response or a short burst of
+		// bidi responses. Longer streams back up until the caller receives.
+		s.messages = make(chan *bytes.Buffer, 4)
+		go s.read()
 	})
 	return s.conn, s.dialErr
 }
@@ -317,15 +340,32 @@ func (s *websocketClientStream) dialError(response *http.Response, err error) er
 	return connect.Errorf(httpToCode(response.StatusCode), "dial WebSocket: HTTP status %d", response.StatusCode).WithCause(cause)
 }
 
-// receive runs after a successful dial.
-func (s *websocketClientStream) receive(msg any) error {
-	conn, _ := s.dial()
+func (s *websocketClientStream) read() {
+	s.readErr = s.readResponse()
+	s.stopSending()
+	close(s.messages)
+	// Close or cancellation may leave unread bodies in the channel.
+	if len(s.messages) == 0 {
+		return
+	}
+	<-s.ctx.Done()
+	for buffer := range s.messages {
+		bufferpool.Put(buffer)
+	}
+}
+
+func (s *websocketClientStream) readResponse() error {
 	buffer := bufferpool.Get()
-	defer bufferpool.Put(buffer)
-	for {
+	defer func() { bufferpool.Put(buffer) }()
+	for first := true; ; first = false {
 		buffer.Reset()
-		messageType, err := websocketReadMessage(s.ioCtx, conn, &s.counter, buffer)
+		messageType, err := websocketReadMessage(s.ioCtx, s.conn, &s.counter, buffer)
 		if err != nil {
+			if errors.Is(err, websocket.ErrMessageTooBig) && s.stopWatching() {
+				// coder already sent 1009. Close would drain the rest of the
+				// message with no deadline, even if Receive is never called.
+				_ = s.conn.CloseNow()
+			}
 			return s.readError(err)
 		}
 		if err := s.ctx.Err(); err != nil {
@@ -335,35 +375,35 @@ func (s *websocketClientStream) receive(msg any) error {
 		if parseErr != nil {
 			return parseErr
 		}
-		if !s.receivedHeader && marker != websocketMarkerLeadingMetadata {
+		if first && marker != websocketMarkerLeadingMetadata {
 			return newWebSocketProtocolError("first message is %c, expected M", marker)
 		}
 		switch marker {
 		case websocketMarkerLeadingMetadata:
-			if s.receivedHeader {
+			if !first {
 				return newWebSocketProtocolError("second M message")
 			}
-			s.receivedHeader = true
 			header, _, decodeErr := websocketDecodeMetadata(buffer.Bytes(), false)
 			if decodeErr != nil {
 				return decodeErr
 			}
-			fromHTTPHeader(s.info.ResponseHeader(), header)
+			s.header = header
 		case websocketMarkerBody:
-			s.info.ReceiveStats = connect.MessageStats{Size: buffer.Len()}
-			if err := s.config.codec.UnmarshalRead(s.ctx, buffer, msg); err != nil {
-				return newWebSocketDecodeError(false, err)
+			select {
+			case s.messages <- buffer:
+				buffer = bufferpool.Get()
+			case <-s.ctx.Done():
+				return wrapIfContextError(s.ctx.Err())
 			}
-			return nil
 		case websocketMarkerServerEndStream:
-			return s.receiveEnd(buffer.Bytes())
+			return s.readEnd(buffer.Bytes())
 		default:
 			return newWebSocketProtocolError("unexpected %c message from server", marker)
 		}
 	}
 }
 
-func (s *websocketClientStream) receiveEnd(payload []byte) error {
+func (s *websocketClientStream) readEnd(payload []byte) error {
 	var end *connectEndStreamMessage
 	if err := json.Unmarshal(payload, &end); err != nil {
 		return newWebSocketProtocolError("S message is invalid: %v", err)
@@ -382,26 +422,51 @@ func (s *websocketClientStream) receiveEnd(payload []byte) error {
 			trailer.Add(key, value)
 		}
 	}
-	fromHTTPHeader(s.info.ResponseTrailer(), trailer)
-	s.release(websocket.StatusNormalClosure, "")
+	s.trailer = trailer
 	if end.Error != nil {
 		return end.Error.asError()
 	}
 	return io.EOF
 }
 
+func (s *websocketClientStream) receive(msg any) error {
+	var buffer *bytes.Buffer
+	select {
+	case buffer = <-s.messages:
+	case <-s.ctx.Done():
+		return wrapIfContextError(s.ctx.Err())
+	}
+	if buffer != nil {
+		defer bufferpool.Put(buffer)
+	}
+	if err := s.ctx.Err(); err != nil {
+		return wrapIfContextError(err)
+	}
+	if s.header != nil {
+		fromHTTPHeader(s.info.ResponseHeader(), s.header)
+		s.header = nil
+	}
+	if buffer == nil {
+		if s.trailer != nil {
+			fromHTTPHeader(s.info.ResponseTrailer(), s.trailer)
+			s.release(websocket.StatusNormalClosure, "")
+		}
+		return s.readErr
+	}
+	s.info.ReceiveStats = connect.MessageStats{Size: buffer.Len()}
+	if err := s.config.codec.UnmarshalRead(s.ctx, buffer, msg); err != nil {
+		return newWebSocketDecodeError(false, err)
+	}
+	return nil
+}
+
 // release closes with the first code it's given. After S, Receive releases
 // again with the RPC's outcome, which must not replace 1000.
 func (s *websocketClientStream) release(closeCode websocket.StatusCode, reason string) {
-	if s.stopWatching() {
-		conn, _ := s.dial()
-		if errors.Is(s.receiveErr, websocket.ErrMessageTooBig) {
-			// coder already sent 1009. Close would drain the rest of the message with no deadline and
-			// hang on a server that stalls.
-			_ = conn.CloseNow()
-		} else {
-			go func() { _ = conn.Close(closeCode, reason) }()
-		}
+	// On cancellation the watcher owns the normal close, even if Receive
+	// wakes up before the watcher runs.
+	if s.ctx.Err() == nil && s.stopWatching() {
+		go func() { _ = s.conn.Close(closeCode, reason) }()
 	}
 	s.cancel()
 }

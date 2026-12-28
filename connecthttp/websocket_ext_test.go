@@ -750,6 +750,35 @@ func TestWebSocketClientSilentServer(t *testing.T) {
 			connecthttp.NewTransport(httpClient, "http://silent", connecthttp.WithWebSocket()),
 		))
 	}
+	for _, test := range []struct {
+		name string
+		code connect.Code
+	}{
+		{"cancel_during_send", connect.CodeCanceled},
+		{"deadline_during_send", connect.CodeDeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				// The server reads only M, so the write of B blocks.
+				client := newClient(t, silentServer(t, 1))
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				stream, err := client.CumSum(ctx)
+				assert.Nil(t, err)
+				assert.Nil(t, stream.SendHeaders())
+				sent := make(chan error, 1)
+				go func() { sent <- stream.Send(&pingv1.CumSumRequest{}) }()
+				synctest.Wait()
+				if test.code == connect.CodeCanceled {
+					cancel()
+				}
+				assertRemote(t, <-sent, test.code, "blocked Send")
+				assertRemote(t, stream.Send(&pingv1.CumSumRequest{}), test.code, "next Send")
+				assert.Nil(t, stream.Close())
+			})
+		})
+	}
 	t.Run("after_end_stream", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
@@ -1601,11 +1630,13 @@ func TestWebSocketServerStalls(t *testing.T) {
 func TestWebSocketClientStalls(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name     string
-		cancel   bool
-		wantCode connect.Code
+		name      string
+		cancel    bool
+		noReceive bool
+		wantCode  connect.Code
 	}{
 		{name: "oversized_message", wantCode: connect.CodeResourceExhausted},
+		{name: "oversized_without_receive", noReceive: true},
 		{name: "cancel", cancel: true, wantCode: connect.CodeCanceled},
 	}
 	for _, test := range tests {
@@ -1635,6 +1666,14 @@ func TestWebSocketClientStalls(t *testing.T) {
 			stream, err := client.CumSum(ctx)
 			assert.Nil(t, err)
 			assert.Nil(t, stream.SendHeaders())
+			if test.noReceive {
+				// coder has already sent 1009. Closing must not wait for the
+				// remainder of the oversized frame, even without Receive.
+				assertWebSocketSendEOF(t, stream.Send, &pingv1.CumSumRequest{})
+				assert.Nil(t, stream.Close())
+				_ = receiveWithin(t, closed, "client close")
+				return
+			}
 			received := make(chan error, 1)
 			go func() {
 				_, err := stream.Receive()
@@ -1972,6 +2011,178 @@ func TestWebSocketClientInvalidMetadata(t *testing.T) {
 			assert.Equal(t, connect.CodeOf(err), connect.CodeInternal)
 		})
 	}
+}
+
+func TestWebSocketClientSendEarlyEOF(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		bidi      bool
+		header    string
+		responses int
+		denied    bool
+	}{
+		{name: "denied", denied: true},
+		{name: "denied_with_header", header: "early", denied: true},
+		{name: "response", header: "early", responses: 1},
+		{name: "bidi_denied", bidi: true, denied: true},
+		{name: "bidi_empty", bidi: true},
+		{name: "bidi_one", bidi: true, responses: 1},
+		{name: "bidi_several", bidi: true, header: "early", responses: 3},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				// Neither handler reads a request message.
+				setMetadata := func(ctx context.Context) {
+					info, _ := connect.CallInfoForServerContext(ctx)
+					if test.header != "" {
+						info.ResponseHeader().Set("X-Header", test.header)
+					}
+					info.ResponseTrailer().Set("X-Trailer", "done")
+				}
+				server := newWebSocketServer(t, &pluggablePingServer{
+					sum: func(ctx context.Context, _ pingv1connect.PingServiceSumServerStream) (*pingv1.SumResponse, error) {
+						setMetadata(ctx)
+						if test.denied {
+							return nil, connect.NewError(connect.CodePermissionDenied, "refused")
+						}
+						return &pingv1.SumResponse{Sum: 1}, nil
+					},
+					cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+						setMetadata(ctx)
+						if test.denied {
+							return connect.NewError(connect.CodePermissionDenied, "refused")
+						}
+						for i := range test.responses {
+							if err := stream.Send(&pingv1.CumSumResponse{Sum: int64(i + 1)}); err != nil {
+								return err
+							}
+						}
+						return nil
+					},
+				})
+				client := connect.NewClient(connecthttp.NewTransport(
+					&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
+				))
+				spec := connect.Spec{StreamType: connect.StreamTypeClient, Procedure: pingv1connect.PingServiceSumProcedure}
+				var request any = &pingv1.SumRequest{}
+				var response interface{ GetSum() int64 } = &pingv1.SumResponse{}
+				if test.bidi {
+					spec = connect.Spec{StreamType: connect.StreamTypeBidi, Procedure: pingv1connect.PingServiceCumSumProcedure}
+					request, response = &pingv1.CumSumRequest{}, &pingv1.CumSumResponse{}
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				ctx, info := connect.NewClientContext(ctx)
+				stream, err := client.CallClientStream(ctx, spec)
+				assert.Nil(t, err)
+				defer stream.Close()
+				assertWebSocketSendEOF(t, stream.Send, request)
+				assert.Nil(t, stream.CloseSend())
+				for i := range test.responses {
+					assert.Nil(t, stream.Receive(response))
+					assert.Equal(t, response.GetSum(), int64(i+1))
+					assert.Equal(t, info.ReceiveStats.Size, 2)
+					assert.Equal(t, info.ResponseHeader().Get("X-Header"), test.header)
+					if test.bidi {
+						assert.Zero(t, info.ResponseTrailer().Get("X-Trailer"))
+					} else {
+						assert.Equal(t, info.ResponseTrailer().Get("X-Trailer"), "done")
+					}
+				}
+				err = stream.Receive(response)
+				if test.denied {
+					assertRemote(t, err, connect.CodePermissionDenied, "Receive")
+					assert.Equal(t, err.Error(), "permission_denied: refused")
+				} else {
+					assert.ErrorIs(t, err, io.EOF)
+				}
+				assert.ErrorIs(t, stream.Receive(response), err)
+				assert.Equal(t, info.ResponseHeader().Get("X-Header"), test.header)
+				assert.Equal(t, info.ResponseTrailer().Get("X-Trailer"), "done")
+			})
+		})
+	}
+}
+
+func TestWebSocketClientSendDropped(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(response, request, &websocket.AcceptOptions{Subprotocols: []string{"connectrpc.1+proto"}})
+		if err != nil {
+			return
+		}
+		_, _, _ = conn.Read(request.Context()) // M
+		_, _, _ = conn.Read(request.Context()) // B
+		_ = conn.CloseNow()                    // no S or Close frame
+	}))
+	defer server.Close()
+	client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+		server.Client(), server.URL, connecthttp.WithWebSocket(),
+	)))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := client.CumSum(ctx)
+	assert.Nil(t, err)
+	defer stream.Close()
+	assert.Nil(t, stream.SendHeaders())
+	assertWebSocketSendEOF(t, stream.Send, &pingv1.CumSumRequest{})
+	_, err = stream.Receive()
+	assertRemote(t, err, connect.CodeUnavailable, "Receive")
+	assert.False(t, errors.Is(err, io.EOF))
+}
+
+func assertWebSocketSendEOF[T any](t *testing.T, send func(T) error, request T) {
+	t.Helper()
+	start := time.Now()
+	for {
+		err := send(request)
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("Send after %s = %v, want EOF within 500ms", elapsed, err)
+		}
+		if err != nil {
+			assert.ErrorIs(t, err, io.EOF)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestWebSocketClientCloseWithoutReceive(t *testing.T) {
+	t.Parallel()
+	// synctest checks that no goroutines are left behind, including a
+	// reader blocked handing off a response to Receive.
+	synctest.Test(t, func(t *testing.T) {
+		var sent atomic.Int32
+		server := newWebSocketServer(t, &pluggablePingServer{
+			cumSum: func(_ context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+				response := &pingv1.CumSumResponse{}
+				response.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 2, protowire.BytesType), make([]byte, 64<<10)))
+				for range 1000 {
+					if err := stream.Send(response); err != nil {
+						return err
+					}
+					sent.Add(1)
+				}
+				return nil
+			},
+		}, connecthttp.WithCompressors())
+		client := pingv1connect.NewPingServiceClient(connect.NewClient(connecthttp.NewTransport(
+			&http.Client{Transport: server.TransportHTTP1()}, server.URL(), connecthttp.WithWebSocket(),
+		)))
+		for range 10 {
+			sent.Store(0)
+			stream, err := client.CumSum(t.Context())
+			assert.Nil(t, err)
+			assert.Nil(t, stream.SendHeaders())
+			synctest.Wait()
+			assert.True(t, sent.Load() < 1000, assert.Sprintf("sent %d responses before Receive", sent.Load()))
+			assert.Nil(t, stream.Close())
+			synctest.Wait()
+		}
+	})
 }
 
 func TestWebSocketClientSendAfterEnd(t *testing.T) {
