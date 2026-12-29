@@ -160,6 +160,7 @@ func TestErrorTypedNil(t *testing.T) {
 	// The library never boxes (*connect.Error)(nil) as an error, but users
 	// may. asError must not report it as a Connect error.
 	var nilErr *connect.Error
+	assert.Zero(t, nilErr.Details())
 	_, ok := asError(nilErr)
 	assert.False(t, ok)
 	_, ok = asError(fmt.Errorf("wrapped: %w", nilErr))

@@ -1022,6 +1022,9 @@ func (e *Error) Message() string {
 // a codec package, such as
 // [connectrpc.com/connect/v2/connectproto.UnmarshalErrorDetail].
 func (e *Error) Details() []*ErrorDetail {
+	if e == nil {
+		return nil
+	}
 	return slices.Clone(e.details)
 }
 
